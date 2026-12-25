@@ -71,7 +71,16 @@ def _channel_handle(channel: Channel) -> str:
     return f" · @{h(channel.username)}" if channel.username else ""
 
 
-def _welcome_text(channels: int, settings: Settings) -> str:
+def _legacy_channels_warning(count: int) -> str:
+    return (
+        f"⚠️ {count} каналов добавлены по ID и не собираются — удалите их "
+        "(/delchannel <номер>) и добавьте по @username."
+    )
+
+
+def _welcome_text(
+    channels: int, settings: Settings, legacy_channels: int = 0
+) -> str:
     lines = [
         (
             "👋 <b>Привет!</b> Я присылаю новые посты из Telegram-каналов "
@@ -90,9 +99,11 @@ def _welcome_text(channels: int, settings: Settings) -> str:
         "",
         (
             "<i>При добавлении канала пришлю его последний пост, дальше — только "
-            "новые. Аккаунт-сборщик должен состоять в закрытых каналах.</i>"
+            "новые. Бот работает только с публичными каналами (@username).</i>"
         ),
     ]
+    if legacy_channels > 0:
+        lines.insert(3, _legacy_channels_warning(legacy_channels))
     return "\n".join(lines)
 
 
@@ -101,6 +112,7 @@ def _settings_text(
     channels: int,
     settings: Settings,
     last_check_at: str | None,
+    legacy_channels: int = 0,
 ) -> str:
     status = "включены ✅" if user.enabled else "на паузе ⏸"
     lines = [
@@ -111,6 +123,8 @@ def _settings_text(
         "📎 Посты: фото, видео и альбомы из канала",
         f"⏱ Проверка каналов: каждые {settings.collect_interval} с",
     ]
+    if legacy_channels > 0:
+        lines.insert(3, _legacy_channels_warning(legacy_channels))
     if last_check_at:
         lines.append(
             "🕓 Последняя проверка: "
@@ -152,10 +166,11 @@ def build_router(
         if existing is None and settings.auto_subscribe_env_channels:
             await db.subscribe_env_channels(user.id)
         channels = await db.count_user_channels(user.id)
+        legacy = await db.count_user_channels_without_username(user.id)
         prefix = ""
         if existing is not None:
             prefix = "С возвращением! Подписки сохранены.\n\n"
-        await message.answer(prefix + _welcome_text(channels, settings))
+        await message.answer(prefix + _welcome_text(channels, settings, legacy))
 
     @router.message(Command("help"))
     async def cmd_help(message: Message) -> None:
@@ -163,7 +178,8 @@ def build_router(
         if user is None:
             return
         channels = await db.count_user_channels(user.id)
-        await message.answer(_welcome_text(channels, settings))
+        legacy = await db.count_user_channels_without_username(user.id)
+        await message.answer(_welcome_text(channels, settings, legacy))
 
     @router.message(Command("addchannel"))
     async def cmd_add_channel(message: Message, command: CommandObject) -> None:
@@ -175,8 +191,8 @@ def build_router(
             await message.answer(
                 "Укажите канал:\n"
                 "<code>/addchannel @rian_ru</code>\n"
-                "<code>/addchannel https://t.me/rian_ru</code>\n"
-                "<code>/addchannel -1001234567890</code>"
+                "<code>/addchannel https://t.me/rian_ru</code>\n\n"
+                "Поддерживаются только публичные каналы с @username."
             )
             return
         if collector is None:
@@ -235,6 +251,21 @@ def build_router(
             if 1 <= index <= len(items):
                 channel = items[index - 1].channel
         else:
+            lowered = raw.lower()
+            looks_like_id = raw.startswith("-") and raw[1:].isdigit()
+            looks_private = (
+                "t.me/c/" in lowered
+                or "t.me/+" in lowered
+                or "joinchat" in lowered
+                or lowered.startswith("tg://join")
+            )
+            if looks_like_id or looks_private:
+                await message.answer(
+                    "Каналы по числовому ID и приватным ссылкам не поддерживаются. "
+                    "Удалите канал по номеру из /channels: "
+                    "<code>/delchannel 2</code>."
+                )
+                return
             channel = await db.find_user_channel_by_ref(user.id, raw)
 
         if channel is None:
@@ -272,7 +303,11 @@ def build_router(
                 )
             else:
                 lines.append("   постов пока нет")
-            if channel.last_error:
+            if not channel.username:
+                lines.append(
+                    "   ⚠️ добавлен по ID — удалите и добавьте по @username"
+                )
+            elif channel.last_error:
                 lines.append(f"   ⚠️ {h(shorten(channel.last_error, 120))}")
             lines.append("")
         lines.append("<i>Удалить: /delchannel 2</i>")
@@ -284,9 +319,10 @@ def build_router(
         if user is None:
             return
         channels = await db.count_user_channels(user.id)
+        legacy = await db.count_user_channels_without_username(user.id)
         last_check = await db.last_channel_check_at(user.id)
         await message.answer(
-            _settings_text(user, channels, settings, last_check)
+            _settings_text(user, channels, settings, last_check, legacy)
         )
 
     @router.message(Command("pause"))

@@ -28,8 +28,8 @@ from aiogram.types import (
 )
 
 from .config import Settings
-from .db import Database
-from .models import MediaItem, PendingPost, User
+from .db import Database, is_delivery_closed
+from .models import MAX_DELIVERY_ATTEMPTS, MediaItem, PendingPost, User
 from .rendering import build_post_caption, build_post_message
 from .utils import iso_utc, utcnow
 
@@ -67,38 +67,138 @@ class PostDelivery:
             return await self._deliver_pending()
 
     async def _deliver_pending(self) -> int:
-        posts = await self._db.list_pending_posts()
+        posts = await self._db.list_pending_posts(limit=None)
+        completed = 0
         for post in posts:
             try:
-                subscribers = await self._db.list_channel_subscribers(post.channel_id)
-                if not subscribers:
-                    await self._db.mark_post_notified(post.id, iso_utc(utcnow()))
-                    continue
-
-                try:
-                    await self._send_post(subscribers, post)
-                except Exception:
-                    log.exception(
-                        "Не удалось разослать пост %s/%s",
-                        post.channel_username or post.channel_id,
-                        post.message_id,
-                    )
-                await self._db.mark_post_notified(post.id, iso_utc(utcnow()))
-                log.info(
-                    "Пост %s/%s разослан %s подписчикам (%s)",
+                all_closed = await self._deliver_post(post)
+            except Exception:
+                log.exception(
+                    "Не удалось разослать пост %s/%s",
                     post.channel_username or post.channel_id,
                     post.message_id,
-                    len(subscribers),
-                    "медиа" if any(item.path for item in post.media) else "текст",
                 )
-            finally:
-                # Файлы удаляем всегда, даже если отправка или запись в БД упали.
-                self._cleanup_media(post)
-        return len(posts)
+                continue
+            if not all_closed:
+                continue
+            try:
+                try:
+                    await self._db.mark_post_notified(
+                        post.id, iso_utc(utcnow())
+                    )
+                    log.info(
+                        "Пост %s/%s разослан подписчикам (%s)",
+                        post.channel_username or post.channel_id,
+                        post.message_id,
+                        "медиа" if any(item.path for item in post.media) else "текст",
+                    )
+                finally:
+                    # Все пары терминальны: файлы удаляем всегда, даже если
+                    # запись notified_at упала — на следующем проходе повторим.
+                    self._cleanup_media(post)
+            except Exception:
+                log.exception(
+                    "Не удалось снять с очереди пост %s/%s",
+                    post.channel_username or post.channel_id,
+                    post.message_id,
+                )
+                continue
+            completed += 1
+        return completed
+
+    async def _deliver_post(self, post: PendingPost) -> bool:
+        """Доставляет пост открытым подписчикам.
+
+        Возвращает True, если все пары (пост, подписчик) доставлены или
+        закрыты и пост можно снять с очереди.
+        """
+        subscribers = await self._db.list_channel_subscribers(post.channel_id)
+        active_ids = {user.id for user in subscribers}
+        states = await self._db.get_delivery_states(post.id)
+
+        # Подписчик мог отписаться, уйти на паузу или быть отключён между
+        # попытками: закрываем его открытую пару, чтобы пост не завис навсегда.
+        for user_id, state in states.items():
+            if not is_delivery_closed(state) and user_id not in active_ids:
+                await self._db.close_delivery(
+                    post.id, user_id, "Подписчик неактивен"
+                )
+                log.info(
+                    "Подписчик %s больше не активен — закрываю пару для поста %s/%s",
+                    user_id,
+                    post.channel_username or post.channel_id,
+                    post.message_id,
+                )
+
+        if not subscribers:
+            return True
+
+        states = await self._db.get_delivery_states(post.id)
+        recipients = [
+            user
+            for user in subscribers
+            if not is_delivery_closed(states.get(user.id))
+        ]
+        media_count = sum(1 for item in post.media if item.path and not item.skipped)
+        for index, user in enumerate(recipients):
+            step = self._send_delay
+            try:
+                delivered = await self._send_post(user, post)
+            except Exception as exc:  # noqa: BLE001 - любая ошибка = попытка
+                state = await self._db.record_delivery_failure(
+                    post.id,
+                    user.id,
+                    f"{type(exc).__name__}: {exc}",
+                    max_attempts=MAX_DELIVERY_ATTEMPTS,
+                )
+                if is_delivery_closed(state):
+                    log.warning(
+                        "Не удалось доставить пост %s/%s пользователю %s "
+                        "за %s попыток — закрываю без повтора",
+                        post.channel_username or post.channel_id,
+                        post.message_id,
+                        user.tg_id,
+                        state.attempts,
+                    )
+                else:
+                    log.warning(
+                        "Не удалось отправить пост %s/%s пользователю %s "
+                        "(попытка %s/%s): %s",
+                        post.channel_username or post.channel_id,
+                        post.message_id,
+                        user.tg_id,
+                        state.attempts,
+                        MAX_DELIVERY_ATTEMPTS,
+                        exc,
+                    )
+            else:
+                if delivered:
+                    await self._db.record_delivery_success(
+                        post.id, user.id, iso_utc(utcnow())
+                    )
+                    step = self._send_delay * max(1, media_count)
+                else:
+                    # Пользователь заблокировал бота: закрываем пару сразу.
+                    await self._db.record_delivery_failure(
+                        post.id,
+                        user.id,
+                        "Пользователь заблокировал бота",
+                        max_attempts=1,
+                    )
+            if index + 1 < len(recipients):
+                await asyncio.sleep(step)
+
+        states = await self._db.get_delivery_states(post.id)
+        return all(is_delivery_closed(states.get(user.id)) for user in subscribers)
 
     # ---------------------------------------------------------------- sending
 
-    async def _send_post(self, subscribers: list[User], post: PendingPost) -> None:
+    async def _send_post(self, user: User, post: PendingPost) -> bool:
+        """Отправляет пост одному подписчику.
+
+        True — доставлено, False — получатель закрыт (заблокировал бота).
+        Исключение означает временную ошибку: попытка будет повторена.
+        """
         text = build_post_message(post, self._settings.display_timezone)
         media = [item for item in post.media if item.path and not item.skipped]
         caption = (
@@ -106,26 +206,16 @@ class PostDelivery:
             if media
             else text
         )
+        if media:
+            return await self._send_with_media(user, media, caption, text)
+        return await self._send_text(user, text)
 
-        for index, user in enumerate(subscribers):
-            # Сбой на одном подписчике не должен лишать поста остальных.
-            try:
-                if media:
-                    await self._send_with_media(user, media, caption, text)
-                    step = self._send_delay * max(1, len(media))
-                else:
-                    await self._send_text(user, text)
-                    step = self._send_delay
-            except Exception:
-                log.exception(
-                    "Не удалось отправить пост %s/%s пользователю %s",
-                    post.channel_username or post.channel_id,
-                    post.message_id,
-                    user.tg_id,
-                )
-                step = self._send_delay
-            if index + 1 < len(subscribers):
-                await asyncio.sleep(step)
+    async def _disable_blocked(self, user: User) -> None:
+        await self._db.set_user_enabled(user.id, False)
+        log.info(
+            "Пользователь %s заблокировал бота — уведомления выключены",
+            user.tg_id,
+        )
 
     async def _send_with_media(
         self,
@@ -133,36 +223,31 @@ class PostDelivery:
         media: list[MediaItem],
         caption: str,
         fallback_text: str,
-    ) -> None:
+    ) -> bool:
         """Отправляет медиа, а при ошибке — текстовую версию со ссылкой."""
         for attempt in range(2):
             try:
                 await self._send_media(user.tg_id, media, caption)
-                return
+                return True
             except TelegramRetryAfter as exc:
                 if attempt:
                     log.warning(
                         "Flood wait: медиа для %s так и не отправлено", user.tg_id
                     )
-                    await self._send_text(user, fallback_text)
-                    return
+                    return await self._send_text(user, fallback_text)
                 wait = min(exc.retry_after + 1, MAX_RETRY_AFTER)
                 log.warning("Flood wait %s с: повторяю медиа для %s", wait, user.tg_id)
                 await asyncio.sleep(wait)
             except TelegramForbiddenError:
-                await self._db.set_user_enabled(user.id, False)
-                log.info(
-                    "Пользователь %s заблокировал бота — уведомления выключены",
-                    user.tg_id,
-                )
-                return
+                await self._disable_blocked(user)
+                return False
             except (TelegramBadRequest, TelegramAPIError, OSError) as exc:
                 # Файл больше лимита Bot API, неподдерживаемый формат и т.п.
                 log.warning(
                     "Не удалось отправить медиа пользователю %s: %s", user.tg_id, exc
                 )
-                await self._send_text(user, fallback_text)
-                return
+                return await self._send_text(user, fallback_text)
+        return False
 
     async def _send_media(
         self, chat_id: int, media: list[MediaItem], caption: str | None
@@ -220,34 +305,32 @@ class PostDelivery:
             return InputMediaAudio(**kwargs)  # type: ignore[arg-type]
         return InputMediaDocument(**kwargs)  # type: ignore[arg-type]
 
-    async def _send_text(self, user: User, text: str) -> None:
+    async def _send_text(self, user: User, text: str) -> bool:
+        """Отправляет текст. True — доставлено, False — пользователь закрыт."""
         for attempt in range(2):
             try:
                 await self._bot.send_message(
                     user.tg_id, text, link_preview_options=NO_PREVIEW
                 )
-                return
+                return True
             except TelegramRetryAfter as exc:
                 if attempt:
                     log.warning(
                         "Flood wait: пост для %s так и не отправлен", user.tg_id
                     )
-                    return
+                    raise
                 wait = min(exc.retry_after + 1, MAX_RETRY_AFTER)
                 log.warning("Flood wait %s с: повторяю отправку для %s", wait, user.tg_id)
                 await asyncio.sleep(wait)
             except TelegramForbiddenError:
-                await self._db.set_user_enabled(user.id, False)
-                log.info(
-                    "Пользователь %s заблокировал бота — уведомления выключены",
-                    user.tg_id,
-                )
-                return
+                await self._disable_blocked(user)
+                return False
             except TelegramAPIError as exc:
                 log.warning(
                     "Не удалось отправить пост пользователю %s: %s", user.tg_id, exc
                 )
-                return
+                raise
+        return False
 
     # ---------------------------------------------------------------- cleanup
 
@@ -279,7 +362,7 @@ class PostDelivery:
             return 0
 
         referenced: set[Path] = set()
-        for post in await self._db.list_pending_posts():
+        for post in await self._db.list_pending_posts(limit=None):
             for item in post.media:
                 if not item.path:
                     continue

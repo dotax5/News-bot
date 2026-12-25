@@ -32,17 +32,22 @@ class ChannelRefTests(unittest.TestCase):
                 self.assertEqual(ref.username, "rian_ru")
                 self.assertEqual(ref.key, "@rian_ru")
 
-    def test_numeric_ids(self) -> None:
-        self.assertEqual(parse_channel_ref("-1001234567890").peer_id, -1001234567890)
-        self.assertEqual(parse_channel_ref("1234567890").peer_id, -1001234567890)
+    def test_numeric_ids_rejected(self) -> None:
+        for raw in ("-1001234567890", "1234567890"):
+            with self.subTest(raw=raw), self.assertRaises(ChannelRefError) as ctx:
+                parse_channel_ref(raw)
+            self.assertIn("@username", str(ctx.exception).lower())
 
-    def test_private_link(self) -> None:
-        ref = parse_channel_ref("https://t.me/c/1234567890/42")
-        self.assertEqual(ref.peer_id, -1001234567890)
+    def test_private_links_rejected(self) -> None:
+        for raw in ("https://t.me/c/1234567890/42", "t.me/c/123/45"):
+            with self.subTest(raw=raw), self.assertRaises(ChannelRefError) as ctx:
+                parse_channel_ref(raw)
+            self.assertIn("@username", str(ctx.exception).lower())
 
     def test_invite_rejected(self) -> None:
-        with self.assertRaises(ChannelRefError):
+        with self.assertRaises(ChannelRefError) as ctx:
             parse_channel_ref("https://t.me/+AbCdEfGhIjK")
+        self.assertIn("@username", str(ctx.exception).lower())
 
     def test_garbage_rejected(self) -> None:
         with self.assertRaises(ChannelRefError):

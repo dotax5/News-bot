@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from newsbot.db import Database
-from newsbot.models import ChannelInfo, NewPost
+from newsbot.models import ChannelInfo, MediaItem, NewPost
 from newsbot.utils import iso_utc
 
 
@@ -150,6 +150,433 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.db.unsubscribe(user.id, channel.id))
         self.assertEqual(await self.db.channels_to_collect(), [])
 
+    async def test_channels_without_username_are_not_collected(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        user = await self.db.ensure_user(100, "tester", "Test", now=now)
+
+        normal, _ = await self.db.add_or_update_channel(
+            ChannelInfo(key="@test", tg_id=-1001, username="test", title="Тест")
+        )
+        await self.db.subscribe(user.id, normal.id)
+
+        bad: list[int] = []
+        for key, tg_id, username in (
+            ("id:-100555", -100555, None),
+            ("id:-100556", -100556, ""),
+            ("id:-100557", -100557, "  "),
+        ):
+            cursor = await self.db.conn.execute(
+                """
+                INSERT INTO channels (key, tg_id, username, title, source, created_at)
+                VALUES (?, ?, ?, NULL, 'user', ?)
+                """,
+                (key, tg_id, username, iso_utc(now)),
+            )
+            await self.db.conn.commit()
+            channel_id = int(cursor.lastrowid or 0)
+            bad.append(channel_id)
+            await self.db.subscribe(user.id, channel_id)
+
+        # Собираем только канал с публичным @username.
+        self.assertEqual(
+            [item.id for item in await self.db.channels_to_collect()], [normal.id]
+        )
+        # NULL, пустой и пробельный username — все считаются legacy-записями.
+        self.assertEqual(
+            [item.id for item in await self.db.channels_without_username()], bad
+        )
+        self.assertEqual(await self.db.count_user_channels_without_username(user.id), 3)
+
+        # Повторное добавление по @username «оживляет» старую запись.
+        legacy, known = await self.db.add_or_update_channel(
+            ChannelInfo(key="@legacy", tg_id=-100555, username="legacy", title="Legacy")
+        )
+        self.assertTrue(known)
+        self.assertEqual(legacy.id, bad[0])
+        self.assertEqual(legacy.key, "@legacy")
+        self.assertEqual(legacy.username, "legacy")
+        self.assertEqual(legacy.tg_id, -100555)
+        self.assertEqual(
+            [item.id for item in await self.db.channels_to_collect()],
+            [normal.id, bad[0]],
+        )
+        self.assertEqual(
+            [item.id for item in await self.db.channels_without_username()], bad[1:]
+        )
+        self.assertEqual(await self.db.count_user_channels_without_username(user.id), 2)
+
+        # Числовой ID больше не находится: тихий None, без исключения.
+        self.assertIsNone(await self.db.find_user_channel_by_ref(user.id, "-100123"))
+
+    async def test_seed_env_channels_skips_numeric_ids(self) -> None:
+        await self.db.seed_env_channels(["-100123"])
+        cursor = await self.db.conn.execute("SELECT COUNT(*) FROM channels")
+        row = await cursor.fetchone()
+        self.assertEqual(row[0], 0)
+
+    async def test_env_channels_without_username_are_not_subscribed(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        user = await self.db.ensure_user(300, "legacy", "Legacy", now=now)
+        await self.db.conn.execute(
+            """
+            INSERT INTO channels (key, tg_id, username, title, source, created_at)
+            VALUES ('id:-100999', -100999, NULL, NULL, 'env', ?)
+            """,
+            (iso_utc(now),),
+        )
+        await self.db.conn.commit()
+
+        self.assertEqual(await self.db.subscribe_env_channels(user.id), 0)
+        self.assertEqual(await self.db.count_user_channels(user.id), 0)
+
+    async def test_add_or_update_merges_duplicate_channel_rows(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        created = iso_utc(now)
+        old_check = iso_utc(now - timedelta(hours=2))
+        new_check = iso_utc(now - timedelta(minutes=5))
+        user = await self.db.ensure_user(100, "tester", "Test", now=now)
+        bob = await self.db.ensure_user(101, "bob", "Bob", now=now)
+
+        # Дубликат из прода: строка с @username и строка по числовому ID.
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels
+                (key, tg_id, username, title, source, created_at,
+                 last_checked_at, last_error)
+            VALUES ('@codecamp', NULL, 'codecamp', 'Camp', 'user', ?, ?, ?)
+            """,
+            (created, old_check, "старая ошибка"),
+        )
+        username_id = int(cursor.lastrowid or 0)
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels
+                (key, tg_id, username, title, source, created_at,
+                 last_checked_at, last_error)
+            VALUES ('id:-100777', -100777, NULL, 'ID row', 'env', ?, ?, NULL)
+            """,
+            (created, new_check),
+        )
+        id_row_id = int(cursor.lastrowid or 0)
+        await self.db.conn.commit()
+
+        await self.db.subscribe(user.id, id_row_id)
+        await self.db.subscribe(bob.id, username_id)
+        await self.db.insert_posts(
+            username_id,
+            [
+                make_post(1, "Из username-строки", created),
+                make_post(2, "Только username", created),
+            ],
+            notify=False,
+        )
+        await self.db.insert_posts(
+            id_row_id,
+            [
+                make_post(1, "Из ID-строки", created),
+                make_post(3, "Только ID", created),
+            ],
+            notify=False,
+        )
+
+        merged, known = await self.db.add_or_update_channel(
+            ChannelInfo(
+                key="@codecamp", tg_id=-100777, username="codecamp", title="Camp News"
+            )
+        )
+
+        self.assertTrue(known)
+        self.assertEqual(merged.id, username_id)
+        self.assertEqual(merged.key, "@codecamp")
+        self.assertEqual(merged.username, "codecamp")
+        self.assertEqual(merged.tg_id, -100777)
+        self.assertEqual(merged.source, "env")
+        # Более свежая проверка без ошибки очищает старую ошибку.
+        self.assertEqual(merged.last_checked_at, new_check)
+        self.assertIsNone(merged.last_error)
+        rows = await self.db._fetchall("SELECT id FROM channels")
+        self.assertEqual([row["id"] for row in rows], [username_id])
+
+        # Подписки обеих строк сохранены.
+        self.assertEqual(
+            [u.id for u in await self.db.list_channel_subscribers(username_id)],
+            [user.id, bob.id],
+        )
+        # Конфликтный message_id=1 остался от канонической строки,
+        # уникальные посты перенесены без конфликтов.
+        post_rows = await self.db._fetchall(
+            "SELECT message_id, text, channel_id FROM posts ORDER BY message_id"
+        )
+        self.assertEqual(
+            [(row["message_id"], row["text"], row["channel_id"]) for row in post_rows],
+            [
+                (1, "Из username-строки", username_id),
+                (2, "Только username", username_id),
+                (3, "Только ID", username_id),
+            ],
+        )
+        self.assertEqual(await self.db.channels_without_username(), [])
+        self.assertEqual(
+            [item.id for item in await self.db.channels_to_collect()], [username_id]
+        )
+
+    async def test_update_channel_meta_conflict_merges_rows(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        created = iso_utc(now)
+        user = await self.db.ensure_user(200, "tester", "Test", now=now)
+
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels (key, tg_id, username, title, source, created_at)
+            VALUES ('id:-100888', -100888, NULL, 'ID row', 'user', ?)
+            """,
+            (created,),
+        )
+        legacy_id = int(cursor.lastrowid or 0)
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels (key, tg_id, username, title, source, created_at)
+            VALUES ('@camp', NULL, 'camp', 'Camp', 'user', ?)
+            """,
+            (created,),
+        )
+        username_id = int(cursor.lastrowid or 0)
+        await self.db.conn.commit()
+
+        await self.db.subscribe(user.id, legacy_id)
+        await self.db.insert_posts(
+            legacy_id, [make_post(5, "Старый пост", created)], notify=False
+        )
+
+        # Резолвер нашёл @camp и tg_id, который уже занят legacy-строкой.
+        merged = await self.db.update_channel_meta(
+            username_id, -100888, "camp", "Camp News"
+        )
+
+        assert merged is not None
+        self.assertEqual(merged.id, username_id)
+        self.assertEqual(merged.key, "@camp")
+        self.assertEqual(merged.username, "camp")
+        self.assertEqual(merged.tg_id, -100888)
+        rows = await self.db._fetchall("SELECT id FROM channels")
+        self.assertEqual([row["id"] for row in rows], [username_id])
+        self.assertEqual(
+            [u.id for u in await self.db.list_channel_subscribers(username_id)],
+            [user.id],
+        )
+        self.assertEqual(
+            [post.text for post in await self.db.list_pending_posts()],
+            ["Старый пост"],
+        )
+
+    async def test_add_or_update_merges_id_row_into_username_row(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        created_id = iso_utc(now - timedelta(hours=1))
+        created_user = iso_utc(now)
+        user_both = await self.db.ensure_user(301, "both", "Both", now=now)
+        user_loser = await self.db.ensure_user(302, "loser", "Loser", now=now)
+
+        # ID-строка идёт первой, username-строка — второй.
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels
+                (key, tg_id, username, title, source, last_message_id,
+                 created_at, last_checked_at, last_error)
+            VALUES ('id:-100777', -100777, NULL, 'ID title', 'env', 5,
+                    ?, ?, 'старая ошибка')
+            """,
+            (created_id, iso_utc(now - timedelta(hours=2))),
+        )
+        id_row = int(cursor.lastrowid or 0)
+        latest_check = iso_utc(now - timedelta(minutes=5))
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels
+                (key, tg_id, username, title, source, last_message_id,
+                 created_at, last_checked_at, last_error)
+            VALUES ('@legacy', NULL, 'legacy', 'Name', 'user', 3,
+                    ?, ?, 'свежая ошибка')
+            """,
+            (created_user, latest_check),
+        )
+        username_row = int(cursor.lastrowid or 0)
+        await self.db.conn.commit()
+
+        await self.db.subscribe(user_both.id, id_row)
+        await self.db.subscribe(user_both.id, username_row)
+        await self.db.subscribe(user_loser.id, id_row)
+
+        # У username-строки пост уже помечен notified, у ID-строки тот же
+        # message_id ещё pending и с медиа: pending и медиа должны победить.
+        await self.db.insert_posts(
+            username_row,
+            [
+                make_post(
+                    7,
+                    "Старый текст",
+                    created_user,
+                    None,
+                    source_ids=(7,),
+                )
+            ],
+            notify=True,
+        )
+        await self.db.insert_posts(
+            id_row,
+            [
+                make_post(
+                    7,
+                    "",
+                    created_id,
+                    "https://t.me/legacy/7",
+                    has_media=True,
+                    source_ids=(7, 8),
+                ),
+                make_post(9, "Только у ID", created_id),
+            ],
+            notify=False,
+        )
+        media_path = str(
+            Path(self._tmp.name) / "media" / str(id_row) / "7" / "photo.jpg"
+        )
+        await self.db.set_post_media(
+            id_row,
+            7,
+            (MediaItem(kind="photo", path=media_path, size=5),),
+        )
+
+        merged, known = await self.db.add_or_update_channel(
+            ChannelInfo(
+                key="@legacy",
+                tg_id=-100777,
+                username="legacy",
+                title="Legacy",
+            )
+        )
+
+        self.assertTrue(known)
+        self.assertEqual(merged.id, username_row)
+        self.assertEqual(merged.key, "@legacy")
+        self.assertEqual(merged.username, "legacy")
+        self.assertEqual(merged.tg_id, -100777)
+        self.assertEqual(merged.source, "env")
+        self.assertEqual(merged.created_at, created_id)
+        self.assertEqual(merged.last_message_id, 5)
+        # last_checked_at — максимум, last_error — от самой свежей проверки.
+        self.assertEqual(merged.last_checked_at, latest_check)
+        self.assertEqual(merged.last_error, "свежая ошибка")
+        rows = await self.db._fetchall("SELECT id FROM channels")
+        self.assertEqual([row["id"] for row in rows], [username_row])
+
+        self.assertEqual(await self.db.count_user_channels(user_both.id), 1)
+        self.assertEqual(await self.db.count_user_channels(user_loser.id), 1)
+        self.assertEqual(
+            sorted(
+                u.id
+                for u in await self.db.list_channel_subscribers(username_row)
+            ),
+            sorted([user_both.id, user_loser.id]),
+        )
+
+        pending = await self.db.list_pending_posts()
+        self.assertEqual(
+            sorted(post.message_id for post in pending), [7, 9]
+        )
+        post7 = next(post for post in pending if post.message_id == 7)
+        self.assertEqual(post7.channel_id, username_row)
+        self.assertEqual(post7.text, "Старый текст")
+        self.assertEqual(post7.url, "https://t.me/legacy/7")
+        self.assertTrue(post7.has_media)
+        self.assertEqual(post7.source_message_ids, (7, 8))
+        self.assertEqual([item.path for item in post7.media], [media_path])
+
+        self.assertEqual(await self.db.channels_without_username(), [])
+        self.assertEqual(
+            [item.id for item in await self.db.channels_to_collect()],
+            [username_row],
+        )
+        self.assertEqual(await self.db._fetchall("PRAGMA foreign_key_check"), [])
+
+    async def test_channel_merge_preserves_delivery_attempts(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        created = iso_utc(now)
+        user_open = await self.db.ensure_user(401, "open", "Open", now=now)
+        user_done = await self.db.ensure_user(402, "done", "Done", now=now)
+
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels (key, tg_id, username, title, source, created_at)
+            VALUES ('id:-100999', -100999, NULL, 'ID', 'user', ?)
+            """,
+            (created,),
+        )
+        id_row = int(cursor.lastrowid or 0)
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels (key, tg_id, username, title, source, created_at)
+            VALUES ('@merge', NULL, 'merge', 'Merge', 'user', ?)
+            """,
+            (created,),
+        )
+        username_row = int(cursor.lastrowid or 0)
+        await self.db.conn.commit()
+
+        await self.db.insert_posts(
+            username_row, [make_post(5, "Новость", created)], notify=False
+        )
+        await self.db.insert_posts(
+            id_row, [make_post(5, "Новость", created)], notify=False
+        )
+        canonical_post = (
+            await self.db._fetchone(
+                "SELECT id FROM posts WHERE channel_id = ? AND message_id = 5",
+                (username_row,),
+            )
+        )["id"]
+        loser_post = (
+            await self.db._fetchone(
+                "SELECT id FROM posts WHERE channel_id = ? AND message_id = 5",
+                (id_row,),
+            )
+        )["id"]
+
+        # Пара user_open: 2 попытки у канонического поста и 3 у дубликата.
+        for _ in range(2):
+            await self.db.record_delivery_failure(
+                canonical_post, user_open.id, "canonical"
+            )
+        for _ in range(3):
+            await self.db.record_delivery_failure(
+                loser_post, user_open.id, "loser"
+            )
+        # Пара user_done: доставка на каноническом, ошибка на дубликате.
+        await self.db.record_delivery_success(
+            canonical_post, user_done.id, created
+        )
+        await self.db.record_delivery_failure(loser_post, user_done.id, "loser")
+
+        merged, _ = await self.db.add_or_update_channel(
+            ChannelInfo(
+                key="@merge", tg_id=-100999, username="merge", title="Merge"
+            )
+        )
+        self.assertEqual(merged.id, username_row)
+
+        pending = await self.db.list_pending_posts()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0].id, canonical_post)
+        states = await self.db.get_delivery_states(canonical_post)
+        self.assertEqual(states[user_open.id].attempts, 3)
+        self.assertIsNone(states[user_open.id].closed_at)
+        self.assertIsNone(states[user_open.id].delivered_at)
+        self.assertEqual(states[user_done.id].attempts, 1)
+        self.assertEqual(states[user_done.id].delivered_at, created)
+        self.assertIsNotNone(states[user_done.id].closed_at)
+        leftover = await self.db._fetchall(
+            "SELECT * FROM post_deliveries WHERE post_id = ?", (loser_post,)
+        )
+        self.assertEqual(leftover, [])
+
     async def test_subscriptions_are_isolated(self) -> None:
         now = datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
         alice = await self.db.ensure_user(1, "alice", "Alice", now=now)
@@ -220,6 +647,103 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         user = await self.db.ensure_user(200, None, None)
         self.assertEqual(await self.db.subscribe_env_channels(user.id), 2)
         self.assertEqual(await self.db.count_user_channels(user.id), 2)
+
+    async def test_env_seed_promotes_existing_username_row(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels (key, tg_id, username, title, source, created_at)
+            VALUES ('@promo', NULL, 'promo', 'Promo', 'user', ?)
+            """,
+            (iso_utc(now),),
+        )
+        row_id = int(cursor.lastrowid or 0)
+        await self.db.conn.commit()
+
+        await self.db.seed_env_channels(["https://t.me/promo"])
+
+        rows = await self.db._fetchall("SELECT id, source FROM channels")
+        self.assertEqual([(row["id"], row["source"]) for row in rows], [(row_id, "env")])
+        user = await self.db.ensure_user(201, None, None)
+        self.assertEqual(await self.db.subscribe_env_channels(user.id), 1)
+        self.assertEqual(await self.db.count_user_channels(user.id), 1)
+
+    async def test_merge_rolls_back_all_changes_on_error(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        created = iso_utc(now)
+        user = await self.db.ensure_user(210, "rollback", "Rollback", now=now)
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels (key, tg_id, username, title, source, created_at)
+            VALUES ('@roll', NULL, 'roll', 'Roll', 'user', ?)
+            """,
+            (created,),
+        )
+        username_id = int(cursor.lastrowid or 0)
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels (key, tg_id, username, title, source, created_at)
+            VALUES ('id:-100321', -100321, NULL, 'ID Roll', 'user', ?)
+            """,
+            (created,),
+        )
+        id_row = int(cursor.lastrowid or 0)
+        await self.db.conn.commit()
+        await self.db.subscribe(user.id, username_id)
+        await self.db.subscribe(user.id, id_row)
+        await self.db.insert_posts(
+            username_id, [make_post(1, "Пост 1", created)], notify=False
+        )
+        await self.db.insert_posts(
+            id_row, [make_post(2, "Пост 2", created)], notify=False
+        )
+        await self.db.conn.execute(
+            """
+            CREATE TRIGGER fail_channel_delete
+            BEFORE DELETE ON channels
+            BEGIN
+                SELECT RAISE(ABORT, 'delete blocked');
+            END
+            """
+        )
+        await self.db.conn.commit()
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.db.add_or_update_channel(
+                ChannelInfo(
+                    key="@roll", tg_id=-100321, username="roll", title="Roll"
+                )
+            )
+
+        # Транзакция откатилась целиком: обе строки и все дети на месте.
+        channel_rows = await self.db._fetchall("SELECT id FROM channels ORDER BY id")
+        self.assertEqual(
+            [row["id"] for row in channel_rows], [username_id, id_row]
+        )
+        profile_rows = await self.db._fetchall(
+            "SELECT channel_id FROM user_channels ORDER BY channel_id"
+        )
+        self.assertEqual(
+            [row["channel_id"] for row in profile_rows], [username_id, id_row]
+        )
+        post_rows = await self.db._fetchall(
+            "SELECT channel_id, message_id FROM posts ORDER BY message_id"
+        )
+        self.assertEqual(
+            [(row["channel_id"], row["message_id"]) for row in post_rows],
+            [(username_id, 1), (id_row, 2)],
+        )
+        self.assertEqual(await self.db._fetchall("PRAGMA foreign_key_check"), [])
+
+        await self.db.conn.execute("DROP TRIGGER fail_channel_delete")
+        await self.db.conn.commit()
+        merged, known = await self.db.add_or_update_channel(
+            ChannelInfo(key="@roll", tg_id=-100321, username="roll", title="Roll")
+        )
+        self.assertTrue(known)
+        self.assertEqual(merged.id, username_id)
+        self.assertEqual(await self.db.count_user_channels(user.id), 1)
+        self.assertEqual(len(await self.db.list_pending_posts()), 2)
 
     async def test_legacy_database_is_migrated(self) -> None:
         await self.db.close()
@@ -298,6 +822,47 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [post.text for post in await self.db.list_pending_posts()], ["Новый пост"]
         )
+
+    async def test_legacy_database_migration_creates_post_deliveries(self) -> None:
+        await self.db.close()
+        path = self.db.path
+        path.unlink(missing_ok=True)
+        con = sqlite3.connect(path)
+        try:
+            con.executescript(LEGACY_SCHEMA)
+            con.commit()
+        finally:
+            con.close()
+
+        await self.db.connect()
+
+        rows = await self.db._fetchall("PRAGMA table_info(post_deliveries)")
+        columns = {row["name"] for row in rows}
+        self.assertEqual(
+            columns,
+            {
+                "post_id",
+                "user_id",
+                "attempts",
+                "last_error",
+                "delivered_at",
+                "closed_at",
+            },
+        )
+        fk_rows = await self.db._fetchall(
+            "PRAGMA foreign_key_list(post_deliveries)"
+        )
+        self.assertEqual(
+            {
+                (row["from"], row["table"], row["on_delete"])
+                for row in fk_rows
+            },
+            {
+                ("post_id", "posts", "CASCADE"),
+                ("user_id", "users", "CASCADE"),
+            },
+        )
+        self.assertEqual(await self.db._fetchall("PRAGMA foreign_key_check"), [])
 
     async def test_media_columns_are_migrated_from_previous_version(self) -> None:
         await self.db.close()

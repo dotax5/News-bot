@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+# Сколько раз пытаемся доставить пост одному подписчику, прежде чем тихо
+# закрыть пару (пост, пользователь).
+MAX_DELIVERY_ATTEMPTS = 10
+
 
 @dataclass(slots=True, frozen=True)
 class User:
@@ -80,6 +84,26 @@ class PostMirrorState:
     mirror_chat_id: int | None
     mirror_message_ids: tuple[int, ...]
     mirror_requested_at: str | None
+
+
+@dataclass(slots=True, frozen=True)
+class DeliveryState:
+    """Состояние доставки поста конкретному подписчику."""
+
+    post_id: int
+    user_id: int
+    attempts: int = 0
+    last_error: str | None = None
+    delivered_at: str | None = None
+    closed_at: str | None = None
+
+    @property
+    def is_closed(self) -> bool:
+        return (
+            self.delivered_at is not None
+            or self.closed_at is not None
+            or self.attempts >= MAX_DELIVERY_ATTEMPTS
+        )
 
 
 @dataclass(slots=True, frozen=True)

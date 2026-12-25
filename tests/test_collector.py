@@ -8,15 +8,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from telethon.errors import AuthKeyUnregisteredError
+from telethon.errors import AuthKeyUnregisteredError, FloodWaitError
 from telethon.tl.types import Channel as TgChannel
 from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto
+from telethon.utils import get_peer_id
 
 import newsbot.collector as collector_module
-from newsbot.collector import NewsCollector
+from newsbot.collector import CollectorError, NewsCollector
 from newsbot.db import Database
 from newsbot.delivery import PostDelivery
 from newsbot.models import ChannelInfo
+from newsbot.utils import ChannelRef
 
 
 class FakeMessage:
@@ -76,6 +78,40 @@ class FakeTelethonClient:
 
     def push(self, message: FakeMessage) -> None:
         self.messages.append(message)
+
+
+class CountingTelethonClient(FakeTelethonClient):
+    """Считает обращения к Telegram, чтобы проверять пропуск каналов."""
+
+    def __init__(self, messages: list[FakeMessage]) -> None:
+        super().__init__(messages)
+        self.entity_calls = 0
+        self.message_calls = 0
+        self.connected_calls = 0
+        self.dialog_calls = 0
+
+    def is_connected(self) -> bool:
+        self.connected_calls += 1
+        return super().is_connected()
+
+    async def get_entity(self, ref):
+        self.entity_calls += 1
+        return await super().get_entity(ref)
+
+    async def get_dialogs(self, limit=2000):
+        self.dialog_calls += 1
+        return await super().get_dialogs(limit)
+
+    async def get_messages(self, entity, limit=20):
+        self.message_calls += 1
+        return await super().get_messages(entity, limit)
+
+    async def iter_messages(self, entity, min_id=0, limit=100, reverse=False):
+        self.message_calls += 1
+        async for message in super().iter_messages(
+            entity, min_id=min_id, limit=limit, reverse=reverse
+        ):
+            yield message
 
 
 class FlakyTelethonClient(FakeTelethonClient):
@@ -185,6 +221,14 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         )
         collector._client = client
         return collector
+
+    async def _make_legacy(self, *, tg_id: int = -100123) -> None:
+        """Превращает канал в старую запись без @username (как в проде)."""
+        await self.db.conn.execute(
+            "UPDATE channels SET username = NULL, key = ?, tg_id = ? WHERE id = ?",
+            (f"id:{tg_id}", tg_id, self.channel.id),
+        )
+        await self.db.conn.commit()
 
     async def test_first_pass_sends_only_latest_post(self) -> None:
         messages = [
@@ -366,6 +410,223 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pending[0].media), 1)
         self.assertFalse(pending[0].media[0].skipped)
         self.assertTrue(pending[0].media[0].path)
+
+    async def test_legacy_id_channel_is_skipped_without_telegram_reads(self) -> None:
+        # Канал из старой базы: числовой ID без @username.
+        await self._make_legacy()
+        client = CountingTelethonClient(
+            [FakeMessage(3, "Новая", self.now - timedelta(minutes=5))]
+        )
+        collector = self._collector(client)
+
+        self.assertEqual(await collector.collect_once(), 0)
+
+        self.assertEqual(client.entity_calls, 0)
+        self.assertEqual(client.message_calls, 0)
+        self.assertEqual(client.connected_calls, 0)
+        self.assertEqual(client.connect_calls, 0)
+        self.assertEqual(client.dialog_calls, 0)
+        self.assertEqual(self.bot.sent, [])
+        legacy = (await self.db.channels_without_username())[0]
+        self.assertIsNone(legacy.last_error)
+        self.assertIsNone(legacy.last_checked_at)
+
+    async def test_legacy_id_channel_without_dialogs_gives_clear_error(self) -> None:
+        await self._make_legacy()
+        legacy = (await self.db.channels_without_username())[0]
+        client = CountingTelethonClient([])
+        collector = self._collector(client)
+
+        with self.assertRaises(CollectorError) as ctx:
+            await collector._entity_for_channel(legacy)
+
+        self.assertIn("@username", str(ctx.exception))
+        self.assertEqual(client.entity_calls, 0)
+        # Диалоги смотрели один раз, но канала там нет — ничего не выдумываем.
+        self.assertEqual(client.dialog_calls, 1)
+        self.assertEqual(await self.db.channels_without_username(), [legacy])
+
+    async def test_legacy_channel_is_healed_from_dialogs(self) -> None:
+        entity = TgChannel(
+            id=123, title="Тест", photo=None, date=None, username="test"
+        )
+        peer_id = get_peer_id(entity)
+        await self._make_legacy(tg_id=peer_id)
+        legacy = (await self.db.channels_without_username())[0]
+        client = CountingTelethonClient([])
+
+        async def fake_get_dialogs(limit=2000):
+            client.dialog_calls += 1
+            return [SimpleNamespace(entity=entity)]
+
+        client.get_dialogs = fake_get_dialogs  # type: ignore[method-assign]
+        collector = self._collector(client)
+
+        _, username, resolved_peer, channel = await collector._entity_for_channel(
+            legacy
+        )
+
+        self.assertEqual(username, "test")
+        self.assertEqual(resolved_peer, peer_id)
+        self.assertEqual(channel.id, self.channel.id)
+        self.assertEqual(channel.key, "@test")
+        self.assertEqual(channel.username, "test")
+        self.assertEqual(client.dialog_calls, 1)
+        self.assertEqual(await self.db.channels_without_username(), [])
+        self.assertEqual(
+            [item.id for item in await self.db.channels_to_collect()],
+            [self.channel.id],
+        )
+
+    async def test_refresh_dialogs_flag_is_set_only_on_success(self) -> None:
+        entity = TgChannel(
+            id=123, title="Тест", photo=None, date=None, username="test"
+        )
+        client = CountingTelethonClient([])
+        collector = self._collector(client)
+
+        client.get_dialogs = mock.AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        await collector._refresh_dialogs()
+        self.assertFalse(collector._dialogs_refreshed)
+        self.assertIsNone(collector._dialog_map)
+
+        client.get_dialogs = mock.AsyncMock(  # type: ignore[method-assign]
+            return_value=[SimpleNamespace(entity=entity)]
+        )
+        await collector._refresh_dialogs()
+        self.assertTrue(collector._dialogs_refreshed)
+        assert collector._dialog_map is not None
+        self.assertEqual(
+            collector._dialog_map[int(get_peer_id(entity))], ("test", "Тест")
+        )
+
+        collector._dialogs_refreshed = False
+        collector._dialog_map = None
+        client.get_dialogs = mock.AsyncMock(  # type: ignore[method-assign]
+            side_effect=FloodWaitError(request=None)
+        )
+        with self.assertRaises(FloodWaitError):
+            await collector._refresh_dialogs()
+        self.assertFalse(collector._dialogs_refreshed)
+        self.assertIsNone(collector._dialog_map)
+
+    async def test_startup_repair_heals_legacy_channel_from_dialogs(self) -> None:
+        entity = TgChannel(
+            id=123, title="Тест", photo=None, date=None, username="test"
+        )
+        peer_id = get_peer_id(entity)
+        await self._make_legacy(tg_id=peer_id)
+        client = CountingTelethonClient([])
+        client.get_dialogs = mock.AsyncMock(  # type: ignore[method-assign]
+            return_value=[SimpleNamespace(entity=entity)]
+        )
+        collector = self._collector(client)
+
+        await collector._repair_legacy_channels()
+
+        self.assertEqual(await self.db.channels_without_username(), [])
+        channels = await self.db.channels_to_collect()
+        self.assertEqual(len(channels), 1)
+        self.assertEqual(channels[0].id, self.channel.id)
+        self.assertEqual(channels[0].key, "@test")
+        self.assertEqual(channels[0].username, "test")
+        self.assertEqual(channels[0].tg_id, peer_id)
+        client.get_dialogs.assert_awaited_once()
+
+    async def test_startup_repair_merges_existing_username_row(self) -> None:
+        entity = TgChannel(
+            id=123, title="Тест", photo=None, date=None, username="test"
+        )
+        peer_id = get_peer_id(entity)
+        await self._make_legacy(tg_id=peer_id)
+        cursor = await self.db.conn.execute(
+            """
+            INSERT INTO channels
+                (key, tg_id, username, title, source, created_at)
+            VALUES ('@test', NULL, 'test', 'Старая', 'user', ?)
+            """,
+            (self.now.isoformat(),),
+        )
+        username_row = int(cursor.lastrowid or 0)
+        await self.db.conn.commit()
+        await self.db.subscribe(self.user.id, username_row)
+
+        client = FakeTelethonClient([])
+        client.get_dialogs = mock.AsyncMock(  # type: ignore[method-assign]
+            return_value=[SimpleNamespace(entity=entity)]
+        )
+        collector = self._collector(client)
+
+        await collector._repair_legacy_channels()
+
+        rows = await self.db._fetchall("SELECT id FROM channels")
+        self.assertEqual([row["id"] for row in rows], [self.channel.id])
+        channel = (await self.db.channels_to_collect())[0]
+        self.assertEqual(channel.id, self.channel.id)
+        self.assertEqual(channel.key, "@test")
+        self.assertEqual(channel.username, "test")
+        self.assertEqual(channel.tg_id, peer_id)
+        self.assertEqual(await self.db.count_user_channels(self.user.id), 1)
+        self.assertEqual(
+            await self.db._fetchall("PRAGMA foreign_key_check"), []
+        )
+
+    async def test_startup_repair_matches_peer_id_not_positive_id(self) -> None:
+        entity = TgChannel(
+            id=123, title="Тест", photo=None, date=None, username="test"
+        )
+        # Старая ошибка могла сохранить положительный entity.id вместо peer_id.
+        await self._make_legacy(tg_id=entity.id)
+        client = FakeTelethonClient([])
+        client.get_dialogs = mock.AsyncMock(  # type: ignore[method-assign]
+            return_value=[SimpleNamespace(entity=entity)]
+        )
+        collector = self._collector(client)
+
+        await collector._repair_legacy_channels()
+
+        remaining = await self.db.channels_without_username()
+        self.assertEqual([item.id for item in remaining], [self.channel.id])
+
+    async def test_startup_repair_failure_does_not_raise(self) -> None:
+        await self._make_legacy()
+        client = FakeTelethonClient([])
+        client.get_dialogs = mock.AsyncMock(  # type: ignore[method-assign]
+            side_effect=RuntimeError("boom")
+        )
+        collector = self._collector(client)
+
+        await collector._repair_legacy_channels()
+
+        remaining = await self.db.channels_without_username()
+        self.assertEqual([item.id for item in remaining], [self.channel.id])
+        client.get_dialogs.assert_awaited_once()
+
+    async def test_missing_input_entity_gives_friendly_error(self) -> None:
+        collector = self._collector(FakeTelethonClient([]))
+
+        error = collector._friendly_error(
+            ChannelRef(username="ghost", peer_id=None),
+            ValueError(
+                "Could not find the input entity for PeerChannel "
+                "(PeerChannel(channel_id=123))"
+            ),
+        )
+
+        self.assertIn("Telegram не знает этот канал", str(error))
+        self.assertIn("@username", str(error))
+
+    async def test_resolve_channel_requires_public_username(self) -> None:
+        client = FakeTelethonClient([])
+        client.entity = TgChannel(
+            id=123, title="Закрытый", photo=None, date=None, username=None
+        )
+        collector = self._collector(client)
+
+        with self.assertRaises(CollectorError) as ctx:
+            await collector.resolve_channel("@private")
+
+        self.assertIn("@username", str(ctx.exception))
 
     async def test_disconnected_client_reconnects_and_collects(self) -> None:
         client = FlakyTelethonClient(

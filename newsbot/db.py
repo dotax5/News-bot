@@ -13,8 +13,10 @@ from pathlib import Path
 import aiosqlite
 
 from .models import (
+    MAX_DELIVERY_ATTEMPTS,
     Channel,
     ChannelInfo,
+    DeliveryState,
     MediaItem,
     NewPost,
     PendingPost,
@@ -83,6 +85,16 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE INDEX IF NOT EXISTS idx_posts_channel_posted
     ON posts(channel_id, posted_at);
 CREATE INDEX IF NOT EXISTS idx_posts_posted ON posts(posted_at);
+
+CREATE TABLE IF NOT EXISTS post_deliveries (
+    post_id      INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT,
+    delivered_at TEXT,
+    closed_at    TEXT,
+    PRIMARY KEY (post_id, user_id)
+);
 """
 
 # Индекс ссылается на posts.notified_at, поэтому создаётся после миграции
@@ -116,6 +128,22 @@ def _channel_from_row(row: aiosqlite.Row) -> Channel:
         last_error=row["last_error"],
         created_at=row["created_at"],
     )
+
+
+def _delivery_from_row(row: aiosqlite.Row) -> DeliveryState:
+    return DeliveryState(
+        post_id=row["post_id"],
+        user_id=row["user_id"],
+        attempts=row["attempts"],
+        last_error=row["last_error"],
+        delivered_at=row["delivered_at"],
+        closed_at=row["closed_at"],
+    )
+
+
+def is_delivery_closed(state: DeliveryState | None) -> bool:
+    """Пара (пост, пользователь) больше не требует попыток доставки."""
+    return state is not None and state.is_closed
 
 
 def _media_from_json(raw: str | None) -> tuple[MediaItem, ...]:
@@ -297,85 +325,383 @@ class Database:
     async def seed_env_channels(self, refs: Sequence[str]) -> None:
         now = iso_utc(utcnow())
         async with self._lock:
-            for raw in refs:
-                try:
-                    ref = parse_channel_ref(raw)
-                except ValueError as exc:
-                    log.warning("Пропускаю SOURCE_CHANNELS[%r]: %s", raw, exc)
-                    continue
-                await self.conn.execute(
-                    """
-                    INSERT OR IGNORE INTO channels
-                        (key, tg_id, username, title, source, created_at)
-                    VALUES (?, ?, ?, NULL, 'env', ?)
-                    """,
-                    (ref.key, ref.peer_id, ref.username, now),
-                )
-            await self.conn.commit()
+            try:
+                for raw in refs:
+                    try:
+                        ref = parse_channel_ref(raw)
+                    except ValueError as exc:
+                        log.warning(
+                            "Пропускаю SOURCE_CHANNELS[%r]: %s", raw, exc
+                        )
+                        continue
+                    await self.conn.execute(
+                        """
+                        INSERT OR IGNORE INTO channels
+                            (key, tg_id, username, title, source, created_at)
+                        VALUES (?, ?, ?, NULL, 'env', ?)
+                        """,
+                        (ref.key, ref.peer_id, ref.username, now),
+                    )
+                    # Канал уже мог быть добавлен пользователем: повышаем его
+                    # до env, чтобы новые пользователи получали подписку.
+                    await self.conn.execute(
+                        """
+                        UPDATE channels
+                        SET source = 'env'
+                        WHERE lower(key) = lower(?)
+                           OR (
+                                username IS NOT NULL
+                                AND ? IS NOT NULL
+                                AND lower(TRIM(username)) = lower(?)
+                              )
+                        """,
+                        (ref.key, ref.username, ref.username),
+                    )
+                await self.conn.commit()
+            except Exception:
+                await self.conn.rollback()
+                raise
 
     async def subscribe_env_channels(self, user_id: int) -> int:
         async with self._lock:
             cursor = await self.conn.execute(
                 """
                 INSERT OR IGNORE INTO user_channels (user_id, channel_id, added_at)
-                SELECT ?, id, ? FROM channels WHERE source = 'env'
+                SELECT ?, id, ? FROM channels
+                WHERE source = 'env'
+                  AND username IS NOT NULL AND TRIM(username) <> ''
                 """,
                 (user_id, iso_utc(utcnow())),
             )
             await self.conn.commit()
             return max(cursor.rowcount, 0)
 
+    async def _merge_channels_locked(
+        self,
+        rows: list[Channel],
+        *,
+        username: str | None,
+        tg_id: int | None,
+        title: str | None,
+        source: str,
+        canonical_id: int | None = None,
+    ) -> Channel:
+        """Сводит дубликаты канала в одну каноническую запись (под self._lock)."""
+        assert rows
+        clean_username = (username or "").strip() or None
+
+        def _has_username(row: Channel) -> bool:
+            return bool((row.username or "").strip())
+
+        canonical: Channel | None = None
+        if canonical_id is not None:
+            canonical = next((row for row in rows if row.id == canonical_id), None)
+        if canonical is None:
+            with_username = [row for row in rows if _has_username(row)]
+            if with_username:
+                matching = [
+                    row
+                    for row in with_username
+                    if clean_username
+                    and (row.username or "").strip().lower() == clean_username.lower()
+                ]
+                canonical = matching[0] if matching else with_username[0]
+            else:
+                canonical = rows[0]
+
+        usernames = [clean_username] if clean_username else []
+        usernames += [
+            (row.username or "").strip()
+            for row in [canonical, *rows]
+            if (row.username or "").strip()
+        ]
+        merged_username = usernames[0] if usernames else None
+
+        tg_candidates = [tg_id] + [row.tg_id for row in [canonical, *rows]]
+        merged_tg_id = next(
+            (value for value in tg_candidates if value is not None), None
+        )
+
+        titles = [title, canonical.title] + [row.title for row in rows]
+        merged_title = next(
+            (value for value in titles if value and value.strip()), canonical.title
+        )
+        merged_source = (
+            "env"
+            if source == "env" or any(row.source == "env" for row in rows)
+            else "user"
+        )
+        merged_rows = list({row.id: row for row in [canonical, *rows]}.values())
+        merged_last_message_id = max(
+            row.last_message_id for row in merged_rows
+        )
+        created_candidates = [
+            row.created_at for row in merged_rows if row.created_at
+        ]
+        merged_created_at = (
+            min(created_candidates) if created_candidates else canonical.created_at
+        )
+        checked_candidates = [
+            row.last_checked_at for row in merged_rows if row.last_checked_at
+        ]
+        merged_last_checked_at = (
+            max(checked_candidates) if checked_candidates else None
+        )
+        # last_error берём у самой свежей проверки; если проверок не было,
+        # сохраняем общую ошибку только когда она одинакова у всех строк.
+        if merged_last_checked_at is not None:
+            latest_errors = {
+                row.last_error
+                for row in merged_rows
+                if row.last_checked_at == merged_last_checked_at
+            }
+            if len(latest_errors) == 1:
+                merged_last_error = next(iter(latest_errors))
+            elif None in latest_errors:
+                merged_last_error = None
+            else:
+                merged_last_error = min(
+                    error for error in latest_errors if error is not None
+                )
+        else:
+            all_errors = {row.last_error for row in merged_rows}
+            merged_last_error = (
+                next(iter(all_errors)) if len(all_errors) == 1 else None
+            )
+        merged_key = (
+            f"@{merged_username.lower()}" if merged_username else canonical.key
+        )
+
+        def _media_score(raw: str | None) -> int:
+            items = _media_from_json(raw)
+            usable = sum(1 for item in items if item.path and not item.skipped)
+            return usable or len(items)
+
+        # Сначала переносим подписки и посты, затем удаляем дубликаты:
+        # каскад FK не должен унести дочерние строки удаляемого канала.
+        for dup in (row for row in rows if row.id != canonical.id):
+            await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO user_channels (user_id, channel_id, added_at)
+                SELECT user_id, ?, added_at FROM user_channels WHERE channel_id = ?
+                """,
+                (canonical.id, dup.id),
+            )
+            await self.conn.execute(
+                "DELETE FROM user_channels WHERE channel_id = ?", (dup.id,)
+            )
+            dup_posts = await self._fetchall(
+                "SELECT * FROM posts WHERE channel_id = ?", (dup.id,)
+            )
+            for dup_post in dup_posts:
+                existing = await self._fetchone(
+                    """
+                    SELECT * FROM posts
+                    WHERE channel_id = ? AND message_id = ?
+                    """,
+                    (canonical.id, dup_post["message_id"]),
+                )
+                if existing is None:
+                    # id поста сохраняем: на него ссылаются post_deliveries.
+                    await self.conn.execute(
+                        "UPDATE posts SET channel_id = ? WHERE id = ?",
+                        (canonical.id, dup_post["id"]),
+                    )
+                    continue
+
+                # Конфликт по (channel_id, message_id): сводим два поста в один.
+                existing_media = existing["media_json"]
+                dup_media = dup_post["media_json"]
+                if _media_score(dup_media) > _media_score(existing_media):
+                    media_json = dup_media
+                else:
+                    media_json = existing_media or dup_media
+                source_ids = sorted(
+                    set(parse_int_ids(existing["source_message_ids"] or ""))
+                    | set(parse_int_ids(dup_post["source_message_ids"] or ""))
+                )
+                notified_at = None
+                if (
+                    existing["notified_at"] is not None
+                    and dup_post["notified_at"] is not None
+                ):
+                    notified_at = existing["notified_at"]
+                media_state = existing["media_state"]
+                if media_state in (None, "", "pending") and dup_post["media_state"]:
+                    media_state = dup_post["media_state"]
+                await self.conn.execute(
+                    """
+                    UPDATE posts
+                    SET notified_at = ?, text = ?, url = ?, has_media = ?,
+                        source_message_ids = ?, media_json = ?, media_state = ?,
+                        mirror_chat_id = ?, mirror_message_ids = ?,
+                        mirror_requested_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        notified_at,
+                        existing["text"] or dup_post["text"] or "",
+                        existing["url"] or dup_post["url"],
+                        1
+                        if existing["has_media"] or dup_post["has_media"]
+                        else 0,
+                        join_int_ids(source_ids),
+                        media_json,
+                        media_state or "pending",
+                        existing["mirror_chat_id"]
+                        if existing["mirror_chat_id"] is not None
+                        else dup_post["mirror_chat_id"],
+                        existing["mirror_message_ids"]
+                        or dup_post["mirror_message_ids"],
+                        existing["mirror_requested_at"]
+                        or dup_post["mirror_requested_at"],
+                        existing["id"],
+                    ),
+                )
+                # Состояния доставки обеих версий поста сохраняем.
+                await self.conn.execute(
+                    """
+                    INSERT INTO post_deliveries
+                        (post_id, user_id, attempts, last_error,
+                         delivered_at, closed_at)
+                    SELECT ?, user_id, attempts, last_error,
+                           delivered_at, closed_at
+                    FROM post_deliveries WHERE post_id = ?
+                    ON CONFLICT(post_id, user_id) DO UPDATE SET
+                        attempts = MAX(
+                            post_deliveries.attempts, excluded.attempts
+                        ),
+                        last_error = COALESCE(
+                            post_deliveries.last_error, excluded.last_error
+                        ),
+                        delivered_at = COALESCE(
+                            post_deliveries.delivered_at,
+                            excluded.delivered_at
+                        ),
+                        closed_at = COALESCE(
+                            post_deliveries.closed_at,
+                            excluded.closed_at,
+                            post_deliveries.delivered_at,
+                            excluded.delivered_at
+                        )
+                    """,
+                    (existing["id"], dup_post["id"]),
+                )
+                await self.conn.execute(
+                    "DELETE FROM post_deliveries WHERE post_id = ?",
+                    (dup_post["id"],),
+                )
+                await self.conn.execute(
+                    "DELETE FROM posts WHERE id = ?", (dup_post["id"],)
+                )
+            await self.conn.execute("DELETE FROM channels WHERE id = ?", (dup.id,))
+
+        # Уникальные ключи могли занимать удалённые дубликаты — обновляем после них.
+        await self.conn.execute(
+            """
+            UPDATE channels
+            SET key = ?, tg_id = ?, username = ?, title = ?, source = ?,
+                last_message_id = ?, created_at = ?,
+                last_checked_at = ?, last_error = ?
+            WHERE id = ?
+            """,
+            (
+                merged_key,
+                merged_tg_id,
+                merged_username,
+                merged_title,
+                merged_source,
+                merged_last_message_id,
+                merged_created_at,
+                merged_last_checked_at,
+                merged_last_error,
+                canonical.id,
+            ),
+        )
+        row = await self._fetchone(
+            "SELECT * FROM channels WHERE id = ?", (canonical.id,)
+        )
+        assert row is not None
+        return _channel_from_row(row)
+
+    async def _find_channel_rows_locked(
+        self, key: str, tg_id: int | None, username: str | None
+    ) -> list[Channel]:
+        """Все строки канала, которые могут конфликтовать по уникальным ключам."""
+        rows = await self._fetchall(
+            """
+            SELECT * FROM channels
+            WHERE lower(key) = lower(?)
+               OR (? IS NOT NULL AND tg_id = ?)
+               OR (
+                    username IS NOT NULL
+                    AND ? IS NOT NULL
+                    AND lower(TRIM(username)) = lower(?)
+               )
+            ORDER BY id
+            """,
+            (key, tg_id, tg_id, username, username),
+        )
+        return [_channel_from_row(row) for row in rows]
+
     async def add_or_update_channel(
         self, info: ChannelInfo, source: str = "user"
     ) -> tuple[Channel, bool]:
         """Возвращает (канал, был_ли_уже_в_базе)."""
         now = iso_utc(utcnow())
+        username = (info.username or "").strip() or None
+        key = f"@{username.lower()}" if username else info.key
         async with self._lock:
-            rows = await self._fetchall(
-                """
-                SELECT * FROM channels
-                WHERE key = ?
-                   OR (tg_id IS NOT NULL AND tg_id = ?)
-                   OR (username IS NOT NULL AND ? IS NOT NULL AND lower(username) = lower(?))
-                ORDER BY id
-                """,
-                (info.key, info.tg_id, info.username, info.username),
-            )
-            if rows:
-                channel = _channel_from_row(rows[0])
-                new_source = "env" if "env" in (channel.source, source) else "user"
+            for attempt in range(2):
+                rows = await self._find_channel_rows_locked(
+                    key, info.tg_id, username
+                )
+                if rows:
+                    try:
+                        channel = await self._merge_channels_locked(
+                            rows,
+                            username=username,
+                            tg_id=info.tg_id,
+                            title=info.title,
+                            source=source,
+                        )
+                        await self.conn.commit()
+                        return channel, True
+                    except sqlite3.IntegrityError:
+                        await self.conn.rollback()
+                        if attempt:
+                            raise
+                        continue
+                    except Exception:
+                        await self.conn.rollback()
+                        raise
+
                 try:
-                    await self.conn.execute(
+                    cursor = await self.conn.execute(
                         """
-                        UPDATE channels
-                        SET tg_id = ?, username = ?, title = ?, source = ?
-                        WHERE id = ?
+                        INSERT INTO channels
+                            (key, tg_id, username, title, source, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         """,
-                        (info.tg_id, info.username, info.title, new_source, channel.id),
+                        (key, info.tg_id, username, info.title, source, now),
                     )
                 except sqlite3.IntegrityError:
-                    # Конфликт уникальности из-за старой/дублирующей записи:
-                    # сохраняем хотя бы название и источник.
-                    await self.conn.execute(
-                        "UPDATE channels SET title = ?, source = ? WHERE id = ?",
-                        (info.title, new_source, channel.id),
-                    )
+                    # Параллельная запись заняла ключ: перечитываем и сливаем.
+                    await self.conn.rollback()
+                    if attempt:
+                        raise
+                    continue
+                except Exception:
+                    await self.conn.rollback()
+                    raise
                 await self.conn.commit()
-                row = await self._fetchone("SELECT * FROM channels WHERE id = ?", (channel.id,))
+                row = await self._fetchone(
+                    "SELECT * FROM channels WHERE id = ?", (cursor.lastrowid,)
+                )
                 assert row is not None
-                return _channel_from_row(row), True
+                return _channel_from_row(row), False
 
-            cursor = await self.conn.execute(
-                """
-                INSERT INTO channels (key, tg_id, username, title, source, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (info.key, info.tg_id, info.username, info.title, source, now),
-            )
-            await self.conn.commit()
-            row = await self._fetchone("SELECT * FROM channels WHERE id = ?", (cursor.lastrowid,))
-            assert row is not None
-            return _channel_from_row(row), False
+            raise RuntimeError("Не удалось сохранить канал после повтора.")
 
     async def subscribe(self, user_id: int, channel_id: int) -> bool:
         async with self._lock:
@@ -398,6 +724,20 @@ class Database:
     async def count_user_channels(self, user_id: int) -> int:
         row = await self._fetchone(
             "SELECT COUNT(*) AS n FROM user_channels WHERE user_id = ?", (user_id,)
+        )
+        return int(row["n"]) if row else 0
+
+    async def count_user_channels_without_username(self, user_id: int) -> int:
+        """Подписки на каналы без @username (добавлены ранее по числовому ID)."""
+        row = await self._fetchone(
+            """
+            SELECT COUNT(*) AS n
+            FROM channels c
+            JOIN user_channels uc ON uc.channel_id = c.id
+            WHERE uc.user_id = ?
+              AND (c.username IS NULL OR TRIM(c.username) = '')
+            """,
+            (user_id,),
         )
         return int(row["n"]) if row else 0
 
@@ -439,7 +779,10 @@ class Database:
         return _channel_from_row(row) if row else None
 
     async def channels_to_collect(self) -> list[Channel]:
-        """Каналы, у которых есть хотя бы один подписчик.
+        """Публичные каналы, у которых есть хотя бы один подписчик.
+
+        Каналы без @username (добавленные ранее по числовому ID) не собираем:
+        Telethon не может открыть их без access_hash.
 
         Собираем даже при паузе у всех подписчиков: курсор канала продолжает
         двигаться, поэтому после /resume не приходит залп пропущенных постов.
@@ -449,7 +792,20 @@ class Database:
             SELECT DISTINCT c.*
             FROM channels c
             JOIN user_channels uc ON uc.channel_id = c.id
+            WHERE c.username IS NOT NULL AND TRIM(c.username) <> ''
             ORDER BY c.id
+            """
+        )
+        return [_channel_from_row(row) for row in rows]
+
+    async def channels_without_username(self) -> list[Channel]:
+        """Каналы без @username: старые записи, добавленные по числовому ID."""
+        rows = await self._fetchall(
+            """
+            SELECT *
+            FROM channels
+            WHERE username IS NULL OR TRIM(username) = ''
+            ORDER BY id
             """
         )
         return [_channel_from_row(row) for row in rows]
@@ -468,16 +824,49 @@ class Database:
 
     async def update_channel_meta(
         self, channel_id: int, tg_id: int, username: str | None, title: str | None
-    ) -> None:
-        try:
-            await self._execute(
-                "UPDATE channels SET tg_id = ?, username = ?, title = ? WHERE id = ?",
-                (tg_id, username, title, channel_id),
+    ) -> Channel | None:
+        """Обновляет метаданные; при конфликте уникальности сливает дубликаты."""
+        clean_username = (username or "").strip() or None
+        async with self._lock:
+            row = await self._fetchone(
+                "SELECT * FROM channels WHERE id = ?", (channel_id,)
             )
-        except sqlite3.IntegrityError:
-            await self._execute(
-                "UPDATE channels SET title = ? WHERE id = ?", (title, channel_id)
+            if row is None:
+                return None
+            channel = _channel_from_row(row)
+            ref_key = f"@{clean_username.lower()}" if clean_username else channel.key
+            conflicts = await self._fetchall(
+                """
+                SELECT * FROM channels
+                WHERE id <> ?
+                  AND (
+                        lower(key) = lower(?)
+                     OR (tg_id IS NOT NULL AND tg_id = ?)
+                     OR (
+                            username IS NOT NULL
+                            AND ? IS NOT NULL
+                            AND lower(TRIM(username)) = lower(?)
+                        )
+                  )
+                ORDER BY id
+                """,
+                (channel_id, ref_key, tg_id, clean_username, clean_username),
             )
+            rows = [channel] + [_channel_from_row(item) for item in conflicts]
+            try:
+                merged = await self._merge_channels_locked(
+                    rows,
+                    username=clean_username,
+                    tg_id=tg_id,
+                    title=title,
+                    source=channel.source,
+                    canonical_id=channel_id,
+                )
+                await self.conn.commit()
+                return merged
+            except Exception:
+                await self.conn.rollback()
+                raise
 
     async def update_channel_progress(
         self,
@@ -550,19 +939,21 @@ class Database:
             (channel_id, message_id),
         )
 
-    async def list_pending_posts(self, limit: int = 100) -> list[PendingPost]:
-        rows = await self._fetchall(
-            """
+    async def list_pending_posts(
+        self, limit: int | None = None
+    ) -> list[PendingPost]:
+        query = """
             SELECT p.*, c.title AS channel_title, c.username AS channel_username,
                    c.tg_id AS channel_tg_id
             FROM posts p
             JOIN channels c ON c.id = p.channel_id
             WHERE p.notified_at IS NULL
             ORDER BY p.posted_at, p.id
-            LIMIT ?
-            """,
-            (limit,),
-        )
+        """
+        if limit is None:
+            rows = await self._fetchall(query)
+        else:
+            rows = await self._fetchall(query + " LIMIT ?", (limit,))
         return [
             PendingPost(
                 id=row["id"],
@@ -712,6 +1103,130 @@ class Database:
         await self._execute(
             "UPDATE posts SET notified_at = ? WHERE id = ?", (notified_at, post_id)
         )
+
+    # -------------------------------------------------------- delivery states
+
+    async def get_delivery_states(self, post_id: int) -> dict[int, DeliveryState]:
+        """Состояния доставки поста по пользователям (user_id -> состояние)."""
+        async with self._lock:
+            rows = await self._fetchall(
+                "SELECT * FROM post_deliveries WHERE post_id = ?", (post_id,)
+            )
+        return {int(row["user_id"]): _delivery_from_row(row) for row in rows}
+
+    @staticmethod
+    def is_delivery_closed(state: DeliveryState | None) -> bool:
+        """Пара (пост, пользователь) больше не требует попыток доставки."""
+        return is_delivery_closed(state)
+
+    async def record_delivery_success(
+        self, post_id: int, user_id: int, at: str
+    ) -> DeliveryState:
+        async with self._lock:
+            try:
+                await self.conn.execute(
+                    """
+                    INSERT INTO post_deliveries
+                        (post_id, user_id, attempts, delivered_at, closed_at)
+                    VALUES (?, ?, 1, ?, ?)
+                    ON CONFLICT(post_id, user_id) DO UPDATE SET
+                        attempts = attempts + 1,
+                        last_error = NULL,
+                        delivered_at = excluded.delivered_at,
+                        closed_at = excluded.closed_at
+                    """,
+                    (post_id, user_id, at, at),
+                )
+                await self.conn.commit()
+                row = await self._fetchone(
+                    "SELECT * FROM post_deliveries WHERE post_id = ? AND user_id = ?",
+                    (post_id, user_id),
+                )
+            except Exception:
+                await self.conn.rollback()
+                raise
+        assert row is not None
+        return _delivery_from_row(row)
+
+    async def close_delivery(
+        self,
+        post_id: int,
+        user_id: int,
+        reason: str = "",
+        *,
+        at: str | None = None,
+    ) -> DeliveryState | None:
+        """Закрывает пару (пост, пользователь) без новой попытки отправки."""
+        at = at or iso_utc(utcnow())
+        async with self._lock:
+            try:
+                row = await self._fetchone(
+                    "SELECT * FROM post_deliveries WHERE post_id = ? AND user_id = ?",
+                    (post_id, user_id),
+                )
+                if row is None:
+                    return None
+                await self.conn.execute(
+                    """
+                    UPDATE post_deliveries
+                    SET closed_at = COALESCE(closed_at, ?),
+                        last_error = COALESCE(last_error, ?)
+                    WHERE post_id = ? AND user_id = ?
+                    """,
+                    (at, (reason or "")[:500] or None, post_id, user_id),
+                )
+                await self.conn.commit()
+                updated = await self._fetchone(
+                    "SELECT * FROM post_deliveries WHERE post_id = ? AND user_id = ?",
+                    (post_id, user_id),
+                )
+            except Exception:
+                await self.conn.rollback()
+                raise
+        assert updated is not None
+        return _delivery_from_row(updated)
+
+    async def record_delivery_failure(
+        self,
+        post_id: int,
+        user_id: int,
+        error: str,
+        max_attempts: int = MAX_DELIVERY_ATTEMPTS,
+        at: str | None = None,
+    ) -> DeliveryState:
+        """Учитывает неудачную попытку; после max_attempts тихо закрывает пару."""
+        at = at or iso_utc(utcnow())
+        async with self._lock:
+            try:
+                await self.conn.execute(
+                    """
+                    INSERT INTO post_deliveries (post_id, user_id, attempts, last_error)
+                    VALUES (?, ?, 1, ?)
+                    ON CONFLICT(post_id, user_id) DO UPDATE SET
+                        attempts = attempts + 1,
+                        last_error = excluded.last_error
+                    """,
+                    (post_id, user_id, (error or "")[:500]),
+                )
+                await self.conn.execute(
+                    """
+                    UPDATE post_deliveries
+                    SET closed_at = ?
+                    WHERE post_id = ? AND user_id = ?
+                      AND closed_at IS NULL AND attempts >= ?
+                    """,
+                    (at, post_id, user_id, max_attempts),
+                )
+                await self.conn.commit()
+                row = await self._fetchone(
+                    "SELECT * FROM post_deliveries WHERE post_id = ? AND user_id = ?",
+                    (post_id, user_id),
+                )
+            except Exception:
+                await self.conn.rollback()
+                raise
+        assert row is not None
+        return _delivery_from_row(row)
 
     # ----------------------------------------------------------------- helpers
 

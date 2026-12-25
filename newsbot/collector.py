@@ -44,6 +44,10 @@ from .utils import (
 
 log = logging.getLogger(__name__)
 
+_NO_USERNAME_MESSAGE = (
+    "Канал добавлен без @username — удалите его и добавьте по @username"
+)
+
 # Жёсткий лимит скачивания одного медиафайла — 200 МБ.
 MAX_MEDIA_BYTES = 200 * 1024 * 1024
 # Сколько ждать загрузки одного файла, прежде чем считать её проваленной.
@@ -120,6 +124,7 @@ class NewsCollector:
         self._client: TelegramClient | None = None
         self._entity_cache: dict[int, tuple[Any, str | None, int]] = {}
         self._dialogs_refreshed = False
+        self._dialog_map: dict[int, tuple[str, str | None]] | None = None
         self._fatal_error = False
         self.me: str | None = None
         self.me_id: int | None = None
@@ -209,6 +214,65 @@ class NewsCollector:
         self.me_id = me.id if me else None
         self.me = f"@{me.username}" if me and me.username else str(me.id if me else "?")
         log.info("Сборщик авторизован как %s", self.me)
+        try:
+            await self._repair_legacy_channels()
+        except Exception:
+            log.exception("Ошибка восстановления каналов без @username")
+
+    async def _repair_legacy_channels(self) -> None:
+        """Пытается восстановить каналы без @username по списку диалогов.
+
+        Никогда не роняет запуск: при любой проблеме просто предупреждаем.
+        """
+        try:
+            legacy = await self._db.channels_without_username()
+        except Exception:
+            log.exception("Не удалось проверить каналы без @username")
+            return
+        if not legacy:
+            return
+
+        try:
+            await self._refresh_dialogs()
+        except FloodWaitError as exc:
+            log.warning(
+                "Не удалось обновить диалоги для восстановления каналов: "
+                "flood wait (%s с)",
+                getattr(exc, "seconds", "?"),
+            )
+        except Exception as exc:  # noqa: BLE001 - запуск не должен падать
+            log.warning("Не удалось обновить диалоги для восстановления каналов: %s", exc)
+
+        mapping = self._dialog_map or {}
+        healed = 0
+        for channel in legacy:
+            if channel.tg_id is None:
+                continue
+            found = mapping.get(int(channel.tg_id))
+            if found is None:
+                continue
+            username, title = found
+            try:
+                await self._db.update_channel_meta(
+                    channel.id, channel.tg_id, username, title or channel.title
+                )
+                healed += 1
+            except Exception:
+                log.exception("Не удалось восстановить канал %s", channel.key)
+
+        remaining = legacy
+        if healed:
+            log.info("Восстановлено каналов по @username из диалогов: %s", healed)
+            try:
+                remaining = await self._db.channels_without_username()
+            except Exception:
+                log.exception("Не удалось перечитать каналы без @username")
+        if remaining:
+            log.warning(
+                "В базе есть каналы без @username (%s): они добавлены по числовому ID "
+                "и не собираются. Удалите их (/delchannel <номер>) и добавьте по @username.",
+                ", ".join(channel.key for channel in remaining),
+            )
 
     async def stop(self) -> None:
         if self._client is not None:
@@ -228,9 +292,14 @@ class NewsCollector:
             raise CollectorError("Не удалось определить канал или чат.")
 
         username = getattr(entity, "username", None) or None
+        if not username:
+            raise CollectorError(
+                "Канал не имеет публичного @username. "
+                "Бот работает только с публичными каналами."
+            )
         peer_id = get_peer_id(entity)
-        title = getattr(entity, "title", None) or username or str(peer_id)
-        key = f"@{username.lower()}" if username else f"id:{peer_id}"
+        title = getattr(entity, "title", None) or username
+        key = f"@{username.lower()}"
         return ChannelInfo(key=key, tg_id=peer_id, username=username, title=title)
 
     async def _resolve_entity(self, ref: ChannelRef) -> Any:
@@ -245,13 +314,13 @@ class NewsCollector:
             # Потерю связи обрабатывает collect_once: это не ошибка канала.
             raise
         except Exception as first_error:
-            if not self._dialogs_refreshed:
+            if ref.peer_id is not None and not self._dialogs_refreshed:
                 await self._refresh_dialogs()
                 try:
-                    if ref.username:
-                        return await self.client.get_entity(ref.username)
                     assert ref.peer_id is not None
                     return await self.client.get_entity(ref.peer_id)
+                except FloodWaitError:
+                    raise
                 except TRANSPORT_ERRORS:
                     raise
                 except Exception as second_error:
@@ -259,11 +328,34 @@ class NewsCollector:
             raise self._friendly_error(ref, first_error) from first_error
 
     async def _refresh_dialogs(self) -> None:
-        self._dialogs_refreshed = True
         try:
-            await self.client.get_dialogs(limit=2000)
+            dialogs = await self.client.get_dialogs(limit=2000)
+        except FloodWaitError:
+            raise
         except Exception as exc:  # noqa: BLE001 - кэш диалогов не критичен
             log.warning("Не удалось обновить список диалогов: %s", exc)
+            return
+        mapping: dict[int, tuple[str, str | None]] = {}
+        for dialog in dialogs or []:
+            entity = getattr(dialog, "entity", dialog)
+            if isinstance(entity, TgUser):
+                continue
+            username = getattr(entity, "username", None) or None
+            if not username:
+                continue
+            try:
+                peer_id = int(get_peer_id(entity))
+            except Exception:  # noqa: BLE001 - неожиданный тип сущности пропускаем
+                log.debug("Пропускаю диалог без peer id: %r", entity)
+                continue
+            mapping[peer_id] = (username, getattr(entity, "title", None))
+        self._dialog_map = mapping
+        self._dialogs_refreshed = True
+
+    async def _ensure_dialog_map(self) -> None:
+        if self._dialogs_refreshed and self._dialog_map is not None:
+            return
+        await self._refresh_dialogs()
 
     def _friendly_error(self, ref: ChannelRef, error: Exception) -> CollectorError:
         if isinstance(error, UsernameNotOccupiedError):
@@ -275,33 +367,77 @@ class NewsCollector:
                 "Аккаунт-сборщик не состоит в этом канале. "
                 "Вступите в канал под аккаунтом, чья сессия указана в TELEGRAM_SESSION."
             )
+        if isinstance(error, ValueError) and "Could not find the input entity" in str(error):
+            return CollectorError(
+                "Telegram не знает этот канал. "
+                "Проверьте @username или добавьте канал заново."
+            )
         return CollectorError(
             f"Не удалось открыть канал {ref.username or ref.peer_id}: "
             f"{type(error).__name__}: {error}"
         )
 
-    async def _entity_for_channel(self, channel: Channel) -> tuple[Any, str | None, int]:
+    async def _entity_for_channel(
+        self, channel: Channel
+    ) -> tuple[Any, str | None, int, Channel]:
         cached = self._entity_cache.get(channel.id)
         if cached is not None:
-            return cached
+            return (*cached, channel)
 
-        ref = ChannelRef(username=channel.username, peer_id=channel.tg_id)
-        if not ref.username and ref.peer_id is None:
-            try:
-                ref = parse_channel_ref(channel.key)
-            except ValueError as exc:
-                raise CollectorError(f"Некорректная запись канала: {channel.key}") from exc
+        username = (channel.username or "").strip()
+        if not username:
+            # Старая запись без @username: пробуем восстановить по диалогам.
+            channel = await self._heal_legacy_channel(channel)
+            cached = self._entity_cache.get(channel.id)
+            if cached is not None:
+                return (*cached, channel)
+            username = (channel.username or "").strip()
+            if not username:
+                raise CollectorError(_NO_USERNAME_MESSAGE)
 
+        ref = ChannelRef(username=username, peer_id=None)
         entity = await self._resolve_entity(ref)
         if isinstance(entity, TgUser):
             raise CollectorError("Источник оказался личным аккаунтом, а не каналом.")
-        username = getattr(entity, "username", None) or None
+        entity_username = getattr(entity, "username", None) or None
+        if not entity_username:
+            raise CollectorError(
+                "Канал не имеет публичного @username. "
+                "Бот работает только с публичными каналами."
+            )
         peer_id = get_peer_id(entity)
-        title = getattr(entity, "title", None) or username or str(peer_id)
-        await self._db.update_channel_meta(channel.id, peer_id, username, title)
-        info = (entity, username, peer_id)
+        title = getattr(entity, "title", None) or entity_username or str(peer_id)
+        merged = await self._db.update_channel_meta(
+            channel.id, peer_id, entity_username, title
+        )
+        if merged is not None:
+            channel = merged
+        info = (entity, entity_username, peer_id)
         self._entity_cache[channel.id] = info
-        return info
+        return (entity, entity_username, peer_id, channel)
+
+    async def _heal_legacy_channel(self, channel: Channel) -> Channel:
+        """Ищет канал без @username среди диалогов и заполняет username/title."""
+        if channel.tg_id is None:
+            raise CollectorError(_NO_USERNAME_MESSAGE)
+        await self._ensure_dialog_map()
+        found = (self._dialog_map or {}).get(int(channel.tg_id))
+        if found is None:
+            raise CollectorError(_NO_USERNAME_MESSAGE)
+        username, title = found
+        try:
+            merged = await self._db.update_channel_meta(
+                channel.id, channel.tg_id, username, title or channel.title
+            )
+        except Exception:
+            log.exception("Не удалось восстановить канал %s по @username", channel.key)
+            raise CollectorError(_NO_USERNAME_MESSAGE) from None
+        if merged is None or not (merged.username or "").strip():
+            raise CollectorError(_NO_USERNAME_MESSAGE)
+        log.info(
+            "Канал %s восстановлен по @username: @%s", channel.key, merged.username
+        )
+        return merged
 
     async def collect_once(self) -> int:
         """Один проход по всем каналам. Возвращает число новых постов."""
@@ -384,7 +520,7 @@ class NewsCollector:
 
     async def _collect_channel(self, channel: Channel) -> int:
         await self._ensure_connected()
-        entity, username, peer_id = await self._entity_for_channel(channel)
+        entity, username, peer_id, channel = await self._entity_for_channel(channel)
         messages = await self._fetch_messages(entity, channel)
         is_first_pass = channel.last_message_id <= 0
         posts = self._build_posts(messages, username, peer_id)

@@ -11,6 +11,11 @@ from zoneinfo import ZoneInfo
 
 USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{2,31}$")
 
+PUBLIC_CHANNEL_ONLY = (
+    "Бот работает только с публичными каналами: укажите @username "
+    "или ссылку https://t.me/username."
+)
+
 
 class ChannelRefError(ValueError):
     """Ссылка/идентификатор канала не распознан."""
@@ -38,7 +43,11 @@ def iso_utc(value: datetime) -> str:
 
 
 def parse_channel_ref(raw: str) -> ChannelRef:
-    """Понимает @username, username, t.me/username, t.me/c/123/45 и -100... id."""
+    """Понимает @username, username, t.me/username, t.me/s/username и tg://resolve.
+
+    Поддерживаются только публичные каналы: числовые ID и ссылки t.me/c/...
+    отклоняются, потому что без access_hash Telethon не может их открыть.
+    """
     value = raw.strip()
     if not value:
         raise ChannelRefError("Пустая ссылка на канал.")
@@ -46,8 +55,9 @@ def parse_channel_ref(raw: str) -> ChannelRef:
     lowered = value.lower()
     if "t.me/+" in lowered or "joinchat" in lowered or lowered.startswith("tg://join"):
         raise ChannelRefError(
-            "Приватные инвайт-ссылки не поддерживаются: добавьте канал по @username "
-            "или по числовому ID, и аккаунт-сборщик должен уже состоять в нём."
+            "Приватные инвайт-ссылки не поддерживаются: бот работает только с "
+            "публичными каналами — укажите @username или ссылку "
+            "https://t.me/username."
         )
 
     # tg://resolve?domain=username
@@ -73,8 +83,8 @@ def parse_channel_ref(raw: str) -> ChannelRef:
         raise ChannelRefError("Пустая ссылка на канал.")
 
     # t.me/c/<internal_id>/<message_id> — приватный канал/супергруппа.
-    if parts[0].lower() == "c" and len(parts) >= 2 and parts[1].isdigit():
-        return ChannelRef(username=None, peer_id=int(f"-100{parts[1]}"))
+    if parts[0].lower() == "c":
+        raise ChannelRefError(PUBLIC_CHANNEL_ONLY)
 
     if parts[0].lower() == "s" and len(parts) >= 2:
         parts = parts[1:]
@@ -82,15 +92,11 @@ def parse_channel_ref(raw: str) -> ChannelRef:
     first = parts[0].removeprefix("@")
 
     if re.fullmatch(r"-?\d+", first):
-        peer_id = int(first)
-        if peer_id > 0:
-            # Пользователь мог вставить «голый» id канала без -100.
-            peer_id = int(f"-100{peer_id}")
-        return ChannelRef(username=None, peer_id=peer_id)
+        raise ChannelRefError(PUBLIC_CHANNEL_ONLY)
 
     if not USERNAME_RE.fullmatch(first):
         raise ChannelRefError(
-            f"Не понял ссылку {raw!r}. Примеры: @rian_ru, https://t.me/rian_ru, -1001234567890."
+            f"Не понял ссылку {raw!r}. Примеры: @rian_ru, https://t.me/rian_ru."
         )
     return ChannelRef(username=first, peer_id=None)
 
