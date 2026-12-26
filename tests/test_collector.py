@@ -10,7 +10,7 @@ from unittest import mock
 
 from telethon.errors import AuthKeyUnregisteredError, FloodWaitError
 from telethon.tl.types import Channel as TgChannel
-from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto
+from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto, Username
 from telethon.utils import get_peer_id
 
 import newsbot.collector as collector_module
@@ -698,6 +698,71 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
             await collector.resolve_channel("@private")
 
         self.assertIn("@username", str(ctx.exception))
+
+    async def test_resolve_channel_accepts_multiple_usernames(self) -> None:
+        client = FakeTelethonClient([])
+        client.entity = TgChannel(
+            id=123,
+            title="CodeCamp",
+            photo=None,
+            date=None,
+            username=None,
+            usernames=[
+                Username(username="campcode", active=True),
+                Username(username="codecamp", active=True),
+            ],
+        )
+        collector = self._collector(client)
+
+        info = await collector.resolve_channel("@codecamp")
+
+        self.assertEqual(info.username, "codecamp")
+        self.assertEqual(info.key, "@codecamp")
+        self.assertEqual(info.title, "CodeCamp")
+
+    async def test_resolve_channel_ignores_inactive_usernames(self) -> None:
+        client = FakeTelethonClient([])
+        client.entity = TgChannel(
+            id=123,
+            title="Закрытый",
+            photo=None,
+            date=None,
+            username=None,
+            usernames=[Username(username="oldname", active=False)],
+        )
+        collector = self._collector(client)
+
+        with self.assertRaises(CollectorError) as ctx:
+            await collector.resolve_channel("@oldname")
+
+        self.assertIn("@username", str(ctx.exception))
+
+    async def test_refresh_dialogs_uses_active_usernames_list(self) -> None:
+        entity = TgChannel(
+            id=123,
+            title="CodeCamp",
+            photo=None,
+            date=None,
+            username=None,
+            usernames=[
+                Username(username="oldname", active=False),
+                Username(username="campcode", active=True),
+                Username(username="codecamp", active=True),
+            ],
+        )
+        client = FakeTelethonClient([])
+        client.get_dialogs = mock.AsyncMock(  # type: ignore[method-assign]
+            return_value=[SimpleNamespace(entity=entity)]
+        )
+        collector = self._collector(client)
+
+        await collector._refresh_dialogs()
+
+        self.assertTrue(collector._dialogs_refreshed)
+        assert collector._dialog_map is not None
+        self.assertEqual(
+            collector._dialog_map[int(get_peer_id(entity))], ("campcode", "CodeCamp")
+        )
 
     async def test_disconnected_client_reconnects_and_collects(self) -> None:
         client = FlakyTelethonClient(

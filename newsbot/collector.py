@@ -65,6 +65,35 @@ TRANSPORT_ERRORS = (ConnectionError, ConnectionResetError, TimeoutError)
 AUTH_ERRORS = (UnauthorizedError, AuthKeyUnregisteredError)
 
 
+def _public_username(entity: Any, preferred: str | None = None) -> str | None:
+    """Публичный @username канала/чата, включая несколько активных имён.
+
+    У каналов с несколькими username (например, старый и новый алиас)
+    Telegram может не заполнять устаревшее поле username, но присылает
+    полный список usernames с флагами активности.
+    """
+    legacy = getattr(entity, "username", None)
+    if isinstance(legacy, str) and legacy.strip():
+        return legacy.strip()
+
+    candidates: list[str] = []
+    for item in getattr(entity, "usernames", None) or ():
+        name = getattr(item, "username", None)
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if getattr(item, "active", True) is False:
+            continue
+        candidates.append(name.strip())
+    if not candidates:
+        return None
+    if preferred:
+        wanted = preferred.strip().lstrip("@").lower()
+        for name in candidates:
+            if name.lower() == wanted:
+                return name
+    return candidates[0]
+
+
 def _media_kind(message: Any) -> str | None:
     """Тип файлового медиа сообщения или None (превью ссылки, опрос и т.п.)."""
     media = getattr(message, "media", None)
@@ -291,7 +320,7 @@ class NewsCollector:
         if not isinstance(entity, (TgChannel, TgChat)):
             raise CollectorError("Не удалось определить канал или чат.")
 
-        username = getattr(entity, "username", None) or None
+        username = _public_username(entity, ref.username)
         if not username:
             raise CollectorError(
                 "Канал не имеет публичного @username. "
@@ -340,7 +369,7 @@ class NewsCollector:
             entity = getattr(dialog, "entity", dialog)
             if isinstance(entity, TgUser):
                 continue
-            username = getattr(entity, "username", None) or None
+            username = _public_username(entity)
             if not username:
                 continue
             try:
@@ -399,7 +428,7 @@ class NewsCollector:
         entity = await self._resolve_entity(ref)
         if isinstance(entity, TgUser):
             raise CollectorError("Источник оказался личным аккаунтом, а не каналом.")
-        entity_username = getattr(entity, "username", None) or None
+        entity_username = _public_username(entity, username)
         if not entity_username:
             raise CollectorError(
                 "Канал не имеет публичного @username. "
