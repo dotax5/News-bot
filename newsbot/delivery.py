@@ -70,6 +70,15 @@ class PostDelivery:
         posts = await self._db.list_pending_posts(limit=None)
         completed = 0
         for post in posts:
+            if not post.media_ready:
+                # Медиа ещё не скачано (например, прошлый запуск прервался):
+                # не отправляем такой пост текстом в обход медиа.
+                log.debug(
+                    "Пост %s/%s ждёт подготовки медиа",
+                    post.channel_username or post.channel_id,
+                    post.message_id,
+                )
+                continue
             try:
                 all_closed = await self._deliver_post(post)
             except Exception:

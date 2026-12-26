@@ -17,7 +17,7 @@ import newsbot.collector as collector_module
 from newsbot.collector import CollectorError, NewsCollector
 from newsbot.db import Database
 from newsbot.delivery import PostDelivery
-from newsbot.models import ChannelInfo
+from newsbot.models import ChannelInfo, NewPost
 from newsbot.utils import ChannelRef
 
 
@@ -64,7 +64,10 @@ class FakeTelethonClient:
     async def get_dialogs(self, limit=2000):
         return []
 
-    async def get_messages(self, entity, limit=20):
+    async def get_messages(self, entity, limit=20, *, ids=None):
+        if ids is not None:
+            wanted = set(ids) if isinstance(ids, (list, tuple, set)) else {ids}
+            return [m for m in self.messages if m.id in wanted]
         return list(reversed(self.messages[-limit:]))
 
     async def iter_messages(self, entity, min_id=0, limit=100, reverse=False):
@@ -102,9 +105,9 @@ class CountingTelethonClient(FakeTelethonClient):
         self.dialog_calls += 1
         return await super().get_dialogs(limit)
 
-    async def get_messages(self, entity, limit=20):
+    async def get_messages(self, entity, limit=20, *, ids=None):
         self.message_calls += 1
-        return await super().get_messages(entity, limit)
+        return await super().get_messages(entity, limit, ids=ids)
 
     async def iter_messages(self, entity, min_id=0, limit=100, reverse=False):
         self.message_calls += 1
@@ -122,13 +125,13 @@ class FlakyTelethonClient(FakeTelethonClient):
         self.read_calls = 0
         self._fail_next_read = True
 
-    async def get_messages(self, entity, limit=20):
+    async def get_messages(self, entity, limit=20, *, ids=None):
         self.read_calls += 1
         if self._fail_next_read:
             self._fail_next_read = False
             self.connected = False
             raise ConnectionError("Cannot send requests while disconnected")
-        return await super().get_messages(entity, limit)
+        return await super().get_messages(entity, limit, ids=ids)
 
 
 class DeadTelethonClient(FakeTelethonClient):
@@ -142,7 +145,7 @@ class DeadTelethonClient(FakeTelethonClient):
     async def connect(self) -> None:
         self.connect_calls += 1
 
-    async def get_messages(self, entity, limit=20):
+    async def get_messages(self, entity, limit=20, *, ids=None):
         self.read_calls += 1
         raise ConnectionError("Cannot send requests while disconnected")
 
@@ -159,7 +162,7 @@ class RevokedSessionClient(FakeTelethonClient):
         super().__init__([])
         self.read_calls = 0
 
-    async def get_messages(self, entity, limit=20):
+    async def get_messages(self, entity, limit=20, *, ids=None):
         self.read_calls += 1
         raise AuthKeyUnregisteredError(request=None)
 
@@ -385,6 +388,74 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pending[0].media), 1)
         self.assertTrue(pending[0].media[0].skipped)
         self.assertIsNone(pending[0].media[0].path)
+
+    async def test_pending_media_post_is_recovered_after_interrupted_download(
+        self,
+    ) -> None:
+        await self.db.update_channel_progress(
+            self.channel.id, 9, self.now.isoformat()
+        )
+        await self.db.insert_posts(
+            self.channel.id,
+            [
+                NewPost(
+                    message_id=10,
+                    source_message_ids=(10,),
+                    text="Файл",
+                    posted_at=self.now.isoformat(),
+                    url="https://t.me/test/10",
+                    has_media=True,
+                )
+            ],
+            notify=False,
+        )
+        message = FakeMessage(
+            10, "Файл", self.now, media=MessageMediaPhoto(photo=None)
+        )
+        client = FakeTelethonClient([message])
+        collector = self._collector(client)
+
+        await collector.collect_once()
+
+        self.assertEqual(client.download_calls, [10])
+        self.assertTrue(self.bot.captions)
+        self.assertIn("Файл", self.bot.captions[0])
+        self.assertEqual(await self.db.list_pending_posts(), [])
+
+    async def test_pending_media_with_missing_message_falls_back_to_text(
+        self,
+    ) -> None:
+        await self.db.update_channel_progress(
+            self.channel.id, 9, self.now.isoformat()
+        )
+        await self.db.insert_posts(
+            self.channel.id,
+            [
+                NewPost(
+                    message_id=10,
+                    source_message_ids=(10,),
+                    text="Удалённое медиа",
+                    posted_at=self.now.isoformat(),
+                    url="https://t.me/test/10",
+                    has_media=True,
+                )
+            ],
+            notify=False,
+        )
+        collector = self._collector(FakeTelethonClient([]))
+
+        await collector.collect_once()
+
+        row = await self.db._fetchone(
+            "SELECT media_json FROM posts WHERE channel_id = ? AND message_id = 10",
+            (self.channel.id,),
+        )
+        assert row is not None
+        self.assertEqual(row["media_json"], "[]")
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertIn("Удалённое медиа", self.bot.sent[0][1])
+        self.assertIn("https://t.me/test/10", self.bot.sent[0][1])
+        self.assertEqual(await self.db.list_pending_posts(), [])
 
     async def test_downloadable_media_is_saved_before_delivery(self) -> None:
         await self.db.update_channel_progress(

@@ -171,6 +171,29 @@ def _media_from_json(raw: str | None) -> tuple[MediaItem, ...]:
     return tuple(items)
 
 
+def _pending_from_row(row: aiosqlite.Row) -> PendingPost:
+    return PendingPost(
+        id=row["id"],
+        channel_id=row["channel_id"],
+        message_id=row["message_id"],
+        text=row["text"],
+        posted_at=row["posted_at"],
+        url=row["url"],
+        has_media=bool(row["has_media"]),
+        channel_title=row["channel_title"],
+        channel_username=row["channel_username"],
+        channel_tg_id=row["channel_tg_id"],
+        source_message_ids=parse_int_ids(row["source_message_ids"])
+        or (row["message_id"],),
+        mirror_chat_id=row["mirror_chat_id"],
+        mirror_message_ids=parse_int_ids(row["mirror_message_ids"]),
+        mirror_requested_at=row["mirror_requested_at"],
+        media_state=row["media_state"],
+        media=_media_from_json(row["media_json"]),
+        media_prepared=row["media_json"] is not None,
+    )
+
+
 class Database:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -954,28 +977,32 @@ class Database:
             rows = await self._fetchall(query)
         else:
             rows = await self._fetchall(query + " LIMIT ?", (limit,))
-        return [
-            PendingPost(
-                id=row["id"],
-                channel_id=row["channel_id"],
-                message_id=row["message_id"],
-                text=row["text"],
-                posted_at=row["posted_at"],
-                url=row["url"],
-                has_media=bool(row["has_media"]),
-                channel_title=row["channel_title"],
-                channel_username=row["channel_username"],
-                channel_tg_id=row["channel_tg_id"],
-                source_message_ids=parse_int_ids(row["source_message_ids"])
-                or (row["message_id"],),
-                mirror_chat_id=row["mirror_chat_id"],
-                mirror_message_ids=parse_int_ids(row["mirror_message_ids"]),
-                mirror_requested_at=row["mirror_requested_at"],
-                media_state=row["media_state"],
-                media=_media_from_json(row["media_json"]),
-            )
-            for row in rows
-        ]
+        return [_pending_from_row(row) for row in rows]
+
+    async def list_pending_posts_missing_media(
+        self, channel_id: int
+    ) -> list[PendingPost]:
+        """Pending-посты с медиа, для которых медиа ещё не обработано.
+
+        NULL в media_json означает, что скачивание не завершалось (например,
+        процесс остановили посреди прохода). Пустой список в media_json — уже
+        обработанный пост, который можно отправлять текстом со ссылкой.
+        """
+        rows = await self._fetchall(
+            """
+            SELECT p.*, c.title AS channel_title, c.username AS channel_username,
+                   c.tg_id AS channel_tg_id
+            FROM posts p
+            JOIN channels c ON c.id = p.channel_id
+            WHERE p.channel_id = ?
+              AND p.notified_at IS NULL
+              AND p.has_media = 1
+              AND p.media_json IS NULL
+            ORDER BY p.posted_at, p.id
+            """,
+            (channel_id,),
+        )
+        return [_pending_from_row(row) for row in rows]
 
     async def set_post_media(
         self, channel_id: int, message_id: int, media: Sequence[MediaItem]

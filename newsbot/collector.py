@@ -521,6 +521,7 @@ class NewsCollector:
     async def _collect_channel(self, channel: Channel) -> int:
         await self._ensure_connected()
         entity, username, peer_id, channel = await self._entity_for_channel(channel)
+        await self._recover_pending_media(entity, channel)
         messages = await self._fetch_messages(entity, channel)
         is_first_pass = channel.last_message_id <= 0
         posts = self._build_posts(messages, username, peer_id)
@@ -582,8 +583,61 @@ class NewsCollector:
         }
         for post in media_posts:
             items = await self._download_post_media(post, by_id, channel)
-            if not items:
-                continue
+            try:
+                # Пишем даже пустой список: NULL остаётся только у постов,
+                # чьё медиа ещё не обрабатывали (нужно докачать после рестарта).
+                await self._db.set_post_media(channel.id, post.message_id, items)
+            except Exception:
+                log.exception(
+                    "Не удалось сохранить медиа поста %s/%s",
+                    channel.key,
+                    post.message_id,
+                )
+
+    async def _recover_pending_media(self, entity: Any, channel: Channel) -> None:
+        """Докачивает медиа для pending-постов, оставшихся без media_json.
+
+        Такие посты появляются, если процесс остановили посреди скачивания
+        или запись media_json не удалась. Их нельзя отправлять текстом:
+        сначала пробуем получить сообщения по точным id и скачать файлы,
+        затем фиксируем результат (в том числе пустой список — для fallback).
+        """
+        posts = await self._db.list_pending_posts_missing_media(channel.id)
+        if not posts:
+            return
+
+        message_ids = sorted(
+            {message_id for post in posts for message_id in post.source_message_ids}
+        )
+        by_id: dict[int, Any] = {}
+        try:
+            for offset in range(0, len(message_ids), 100):
+                chunk = message_ids[offset : offset + 100]
+                fetched = await asyncio.wait_for(
+                    self.client.get_messages(entity, ids=chunk),
+                    timeout=FETCH_TIMEOUT,
+                )
+                if fetched is None:
+                    continue
+                if not isinstance(fetched, (list, tuple)):
+                    fetched = [fetched]
+                for message in fetched:
+                    message_id = getattr(message, "id", None)
+                    if message is not None and message_id is not None:
+                        by_id[int(message_id)] = message
+        except (FloodWaitError, *TRANSPORT_ERRORS, *AUTH_ERRORS):
+            raise
+        except Exception as exc:  # noqa: BLE001 - не блокируем сбор новых постов
+            log.warning(
+                "Не удалось получить сообщения для докачки медиа %s: %s: %s",
+                channel.key,
+                type(exc).__name__,
+                exc,
+            )
+            return
+
+        for post in posts:
+            items = await self._download_post_media(post, by_id, channel)
             try:
                 await self._db.set_post_media(channel.id, post.message_id, items)
             except Exception:

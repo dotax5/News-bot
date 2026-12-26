@@ -126,6 +126,12 @@ class PendingPost:
     mirror_requested_at: str | None
     media_state: str
     media: tuple[MediaItem, ...] = ()
+    media_prepared: bool = True
+
+    @property
+    def media_ready(self) -> bool:
+        """Медиа поста уже обработано (или его нет) и пост можно рассылать."""
+        return not self.has_media or self.media_prepared
 
     @property
     def copy_message_ids(self) -> tuple[int, ...]:

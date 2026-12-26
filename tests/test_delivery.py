@@ -194,6 +194,27 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(Path(first).exists())
         self.assertFalse(Path(second).exists())
 
+    async def test_unprepared_media_post_is_not_sent_as_text(self) -> None:
+        await self._subscribe(111)
+        await self._insert_post(has_media=True)
+        bot = FakeBot()
+        delivery = self._delivery(bot)
+
+        # media_json ещё NULL: медиа не скачано, отправлять текстом нельзя.
+        self.assertEqual(await delivery.deliver_pending(), 0)
+        self.assertEqual(bot.sent, [])
+        self.assertEqual(bot.photos, [])
+        self.assertEqual(len(await self.db.list_pending_posts()), 1)
+        post = (await self.db.list_pending_posts())[0]
+        self.assertFalse(post.media_ready)
+
+        # После фиксации результата (даже пустого) допустим текстовый fallback.
+        await self.db.set_post_media(self.channel.id, 1, ())
+        self.assertEqual(await delivery.deliver_pending(), 1)
+        self.assertEqual(len(bot.sent), 1)
+        self.assertIn("https://t.me/test/1", bot.sent[0][1])
+        self.assertEqual(await self.db.list_pending_posts(), [])
+
     async def test_skipped_media_falls_back_to_text(self) -> None:
         await self._subscribe(111)
         await self._insert_post(text="", has_media=True)
