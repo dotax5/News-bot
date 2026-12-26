@@ -74,7 +74,7 @@ def _channel_handle(channel: Channel) -> str:
 def _legacy_channels_warning(count: int) -> str:
     return (
         f"⚠️ {count} каналов добавлены по ID и не собираются — удалите их "
-        "(/delchannel <номер>) и добавьте по @username."
+        "(/delchannel &lt;номер&gt;) и добавьте по @username."
     )
 
 
