@@ -46,6 +46,7 @@ class ChannelInfo:
 class UserChannel:
     channel: Channel
     last_post_at: str | None
+    min_message_id: int = 0
 
 
 @dataclass(slots=True, frozen=True)

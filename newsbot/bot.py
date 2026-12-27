@@ -12,6 +12,7 @@ from aiogram.types import BotCommand, Message
 from .collector import CollectorError, NewsCollector
 from .config import Settings
 from .db import Database
+from .delivery import PostDelivery
 from .models import Channel, User
 from .rendering import CHUNK_LIMIT, ENTITY_LIMIT
 from .utils import format_dt_local, h, shorten, utf16_len
@@ -27,7 +28,7 @@ def bot_commands() -> list[BotCommand]:
         BotCommand(command="channels", description="Список каналов"),
         BotCommand(command="settings", description="Статус подписок"),
         BotCommand(command="pause", description="Пауза уведомлений"),
-        BotCommand(command="resume", description="Возобновить уведомления"),
+        BotCommand(command="resume", description="Сбросить старые посты и включить уведомления"),
         BotCommand(command="help", description="Помощь"),
     ]
 
@@ -95,7 +96,7 @@ def _welcome_text(
         "<code>/delchannel @username</code> — убрать источник",
         "<code>/channels</code> — список каналов",
         "<code>/settings</code> — статус подписок",
-        "<code>/pause</code> и <code>/resume</code> — пауза и возобновление",
+        "<code>/pause</code> и <code>/resume</code> — пауза и сброс старых новостей",
         "",
         (
             "<i>При добавлении канала пришлю его последний пост, дальше — только "
@@ -141,8 +142,17 @@ def build_router(
     db: Database,
     settings: Settings,
     collector: NewsCollector | None,
+    delivery: PostDelivery | None = None,
 ) -> Router:
     router = Router(name="newsbot")
+    user_command_locks: dict[int, asyncio.Lock] = {}
+
+    def _user_command_lock(user_id: int) -> asyncio.Lock:
+        lock = user_command_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            user_command_locks[user_id] = lock
+        return lock
 
     async def _get_user(message: Message) -> User | None:
         if message.from_user is None:
@@ -330,10 +340,12 @@ def build_router(
         user = await _get_user(message)
         if user is None:
             return
-        await db.set_user_enabled(user.id, False)
+        async with _user_command_lock(user.id):
+            await db.set_user_enabled(user.id, False)
         await message.answer(
             "⏸ Уведомления на паузе.\n"
-            "Пропущенные посты не дошлю: после /resume будут приходить только новые."
+            "Пропущенные посты не дошлю: после /resume старые посты из очереди "
+            "удалятся, придут только новые."
         )
 
     @router.message(Command("resume"))
@@ -341,10 +353,46 @@ def build_router(
         user = await _get_user(message)
         if user is None:
             return
-        await db.set_user_enabled(user.id, True)
-        await message.answer(
-            "▶️ Уведомления включены. Новые посты снова приходят сразу после публикации."
-        )
+        async with _user_command_lock(user.id):
+            status = await message.answer(
+                "⏳ Сбрасываю старые посты и включаю уведомления…"
+            )
+            try:
+                if collector is not None:
+                    await collector.reset_user(user.id)
+                else:
+                    await db.begin_user_reset(user.id)
+                    cutoffs: dict[int, int] = {}
+                    for item in await db.list_user_channels_with_status(user.id):
+                        cutoffs[item.channel.id] = (
+                            await db.known_channel_message_id(item.channel.id)
+                        )
+                    await db.finish_user_reset(user.id, cutoffs)
+                    if delivery is not None:
+                        try:
+                            await delivery.finalize_drained_pending()
+                        except Exception:
+                            log.exception(
+                                "Не удалось сразу очистить очередь после /resume"
+                            )
+            except (CollectorError, TimeoutError) as exc:
+                await status.edit_text(
+                    f"❌ Не удалось завершить сброс: {h(str(exc))}\n"
+                    "Старые посты не отправляются, уведомления остаются на паузе. "
+                    "Повторите /resume."
+                )
+                return
+            except Exception:
+                log.exception("Ошибка персонального сброса /resume")
+                await status.edit_text(
+                    "❌ Не удалось завершить сброс. Старые посты не отправляются, "
+                    "уведомления остаются на паузе. Повторите /resume."
+                )
+                return
+            await status.edit_text(
+                "▶️ Уведомления включены. Старые посты из вашей очереди больше не "
+                "будут доставлены; новые приходят сразу после публикации."
+            )
 
     @router.message(F.text.startswith("/"))
     async def cmd_unknown(message: Message) -> None:

@@ -58,6 +58,8 @@ RECONNECT_BACKOFF: tuple[float, ...] = (2.0, 5.0)
 # Предел ожидания установки соединения и ответа на запрос истории.
 CONNECT_TIMEOUT = 30.0
 FETCH_TIMEOUT = 120.0
+# /resume не должен подвешивать бота: последний ID берём быстро.
+RESET_FETCH_TIMEOUT = 15.0
 # Проблемы транспорта: связь с Telegram пропала, нужен реконнект.
 # OSError сюда не входит: ошибки диска/БД реконнектом не лечатся.
 TRANSPORT_ERRORS = (ConnectionError, ConnectionResetError, TimeoutError)
@@ -468,6 +470,71 @@ class NewsCollector:
         )
         return merged
 
+    async def latest_message_ids(self, channels: list[Channel]) -> dict[int, int]:
+        """Возвращает {channel_id: ID последнего сообщения} для публичных каналов.
+
+        Используется /resume как персональная граница: всё, что опубликовано
+        не позже снятого ID, этому пользователю уже не доставляем.
+        """
+        await self._ensure_connected()
+        result: dict[int, int] = {}
+        for channel in channels:
+            if not (channel.username or "").strip():
+                continue
+            entity, _username, _peer_id, merged = await self._entity_for_channel(
+                channel
+            )
+            response = await asyncio.wait_for(
+                self.client.get_messages(entity, limit=1),
+                timeout=RESET_FETCH_TIMEOUT,
+            )
+            latest = 0
+            if isinstance(response, (list, tuple)):
+                latest = max(
+                    (
+                        int(getattr(message, "id", 0) or 0)
+                        for message in response
+                    ),
+                    default=0,
+                )
+            elif response is not None:
+                latest = int(getattr(response, "id", 0) or 0)
+            result[merged.id] = latest
+        return result
+
+    async def reset_user(self, user_id: int) -> None:
+        """Персональный сброс /resume: только для указанного пользователя.
+
+        Сначала пользователь отключается и его старые пары доставки
+        закрываются, затем фиксируются последние ID его каналов. При ошибке
+        Telegram пользователь остаётся выключенным (старые посты не уйдут),
+        другие подписчики не затрагиваются.
+        """
+        await self._db.begin_user_reset(user_id)
+        items = await self._db.list_user_channels_with_status(user_id)
+        channels = [item.channel for item in items]
+        public_channels = [
+            channel for channel in channels if (channel.username or "").strip()
+        ]
+
+        cutoffs: dict[int, int] = {}
+        if public_channels:
+            cutoffs.update(await self.latest_message_ids(public_channels))
+        for channel in channels:
+            cutoffs.setdefault(channel.id, 0)
+        for channel_id in list(cutoffs):
+            known = await self._db.known_channel_message_id(channel_id)
+            cutoffs[channel_id] = max(cutoffs[channel_id], known)
+
+        await self._db.finish_user_reset(user_id, cutoffs)
+        if self._delivery is not None:
+            try:
+                await self._delivery.finalize_drained_pending()
+            except Exception:
+                log.exception(
+                    "Не удалось сразу очистить старую очередь после /resume"
+                )
+
     async def collect_once(self) -> int:
         """Один проход по всем каналам. Возвращает число новых постов."""
         channels = await self._db.channels_to_collect()
@@ -605,6 +672,13 @@ class NewsCollector:
         media_posts = [post for post in posts if post.has_media]
         if not media_posts:
             return
+        min_cutoff = await self._db.min_active_subscription_cutoff(channel.id)
+        if min_cutoff is None:
+            # Активных подписчиков нет: никому эти файлы сейчас не нужны.
+            return
+        media_posts = [post for post in media_posts if post.message_id > min_cutoff]
+        if not media_posts:
+            return
         by_id = {
             message.id: message
             for message in messages
@@ -632,6 +706,12 @@ class NewsCollector:
         затем фиксируем результат (в том числе пустой список — для fallback).
         """
         posts = await self._db.list_pending_posts_missing_media(channel.id)
+        if not posts:
+            return
+        min_cutoff = await self._db.min_active_subscription_cutoff(channel.id)
+        if min_cutoff is None:
+            return
+        posts = [post for post in posts if post.message_id > min_cutoff]
         if not posts:
             return
 

@@ -70,6 +70,19 @@ class PostDelivery:
         posts = await self._db.list_pending_posts(limit=None)
         completed = 0
         for post in posts:
+            try:
+                eligible, recipients = await self._reconcile_post(post)
+            except Exception:
+                log.exception(
+                    "Не удалось подготовить пост %s/%s",
+                    post.channel_username or post.channel_id,
+                    post.message_id,
+                )
+                continue
+            if not recipients:
+                if await self._finalize_post(post, delivered=False):
+                    completed += 1
+                continue
             if not post.media_ready:
                 # Медиа ещё не скачано (например, прошлый запуск прервался):
                 # не отправляем такой пост текстом в обход медиа.
@@ -80,7 +93,7 @@ class PostDelivery:
                 )
                 continue
             try:
-                all_closed = await self._deliver_post(post)
+                all_closed = await self._deliver_post(post, eligible, recipients)
             except Exception:
                 log.exception(
                     "Не удалось разослать пост %s/%s",
@@ -90,67 +103,149 @@ class PostDelivery:
                 continue
             if not all_closed:
                 continue
-            try:
+            if await self._finalize_post(post, delivered=True):
+                completed += 1
+        return completed
+
+    async def finalize_drained_pending(self) -> int:
+        """Снимает с очереди посты, которым больше некому их доставлять.
+
+        Нужен после персонального /resume, чтобы сразу удалить старые медиа,
+        не дожидаясь следующего прохода доставки. Ничего не отправляет.
+        """
+        if self._lock.locked():
+            return 0
+        async with self._lock:
+            posts = await self._db.list_pending_posts(limit=None)
+            completed = 0
+            for post in posts:
                 try:
-                    await self._db.mark_post_notified(
-                        post.id, iso_utc(utcnow())
+                    _, recipients = await self._reconcile_post(post)
+                except Exception:
+                    log.exception(
+                        "Не удалось подготовить пост %s/%s",
+                        post.channel_username or post.channel_id,
+                        post.message_id,
                     )
+                    continue
+                if recipients:
+                    continue
+                if await self._finalize_post(post, delivered=False):
+                    completed += 1
+            return completed
+
+    async def _finalize_post(self, post: PendingPost, *, delivered: bool) -> bool:
+        """Снимает пост с очереди и удаляет его медиа.
+
+        Файлы удаляем в finally даже при ошибке записи notified_at: если
+        отметка не сохранилась, на следующем проходе повторим без отправки.
+        """
+        try:
+            try:
+                await self._db.mark_post_notified(post.id, iso_utc(utcnow()))
+                if delivered:
                     log.info(
                         "Пост %s/%s разослан подписчикам (%s)",
                         post.channel_username or post.channel_id,
                         post.message_id,
                         "медиа" if any(item.path for item in post.media) else "текст",
                     )
-                finally:
-                    # Все пары терминальны: файлы удаляем всегда, даже если
-                    # запись notified_at упала — на следующем проходе повторим.
-                    self._cleanup_media(post)
-            except Exception:
-                log.exception(
-                    "Не удалось снять с очереди пост %s/%s",
-                    post.channel_username or post.channel_id,
-                    post.message_id,
-                )
-                continue
-            completed += 1
-        return completed
+                else:
+                    log.info(
+                        "Пост %s/%s снят с очереди: получателей нет",
+                        post.channel_username or post.channel_id,
+                        post.message_id,
+                    )
+            finally:
+                self._cleanup_media(post)
+        except Exception:
+            log.exception(
+                "Не удалось снять с очереди пост %s/%s",
+                post.channel_username or post.channel_id,
+                post.message_id,
+            )
+            return False
+        return True
 
-    async def _deliver_post(self, post: PendingPost) -> bool:
-        """Доставляет пост открытым подписчикам.
+    async def _reconcile_post(
+        self, post: PendingPost
+    ) -> tuple[list[User], list[User]]:
+        """Закрывает недоступные пары и возвращает (подходящие, открытые).
 
-        Возвращает True, если все пары (пост, подписчик) доставлены или
-        закрыты и пост можно снять с очереди.
+        Подходящие — активные подписчики с min_message_id < message_id поста.
+        Открытые — те из них, кому пост ещё не доставлен и пара не закрыта.
         """
-        subscribers = await self._db.list_channel_subscribers(post.channel_id)
-        active_ids = {user.id for user in subscribers}
+        active_subscribers = await self._db.list_channel_subscribers(post.channel_id)
+        active_ids = {user.id for user in active_subscribers}
+        eligible = await self._db.list_subscribers_for_post(
+            post.channel_id, post.message_id
+        )
+        eligible_ids = {user.id for user in eligible}
         states = await self._db.get_delivery_states(post.id)
 
-        # Подписчик мог отписаться, уйти на паузу или быть отключён между
-        # попытками: закрываем его открытую пару, чтобы пост не завис навсегда.
+        # Подписчик мог отписаться, уйти на паузу, быть отключён или
+        # сбросить старые посты командой /resume между попытками.
         for user_id, state in states.items():
-            if not is_delivery_closed(state) and user_id not in active_ids:
-                await self._db.close_delivery(
-                    post.id, user_id, "Подписчик неактивен"
-                )
+            if is_delivery_closed(state):
+                continue
+            if user_id not in active_ids:
+                await self._db.close_delivery(post.id, user_id, "Подписчик неактивен")
                 log.info(
                     "Подписчик %s больше не активен — закрываю пару для поста %s/%s",
                     user_id,
                     post.channel_username or post.channel_id,
                     post.message_id,
                 )
-
-        if not subscribers:
-            return True
+            elif user_id not in eligible_ids:
+                await self._db.close_delivery(
+                    post.id, user_id, "Пост старше /resume"
+                )
+                log.info(
+                    "Подписчик %s сбросил старые посты — закрываю пару для %s/%s",
+                    user_id,
+                    post.channel_username or post.channel_id,
+                    post.message_id,
+                )
 
         states = await self._db.get_delivery_states(post.id)
         recipients = [
             user
-            for user in subscribers
+            for user in eligible
             if not is_delivery_closed(states.get(user.id))
         ]
+        return eligible, recipients
+
+    async def _deliver_post(
+        self, post: PendingPost, eligible: list[User], recipients: list[User]
+    ) -> bool:
+        """Доставляет пост открытым подходящим подписчикам.
+
+        Возвращает True, если все пары подходящих подписчиков доставлены или
+        закрыты и пост можно снять с очереди.
+        """
         media_count = sum(1 for item in post.media if item.path and not item.skipped)
         for index, user in enumerate(recipients):
             step = self._send_delay
+            # Повторно проверяем прямо перед отправкой: пользователь мог
+            # нажать /resume или /pause, пока проход рассылал другие посты.
+            try:
+                fresh_eligible = await self._db.list_subscribers_for_post(
+                    post.channel_id, post.message_id
+                )
+                fresh_states = await self._db.get_delivery_states(post.id)
+            except Exception:
+                log.exception(
+                    "Не удалось перепроверить получателя %s для %s/%s",
+                    user.id,
+                    post.channel_username or post.channel_id,
+                    post.message_id,
+                )
+                fresh_eligible = eligible
+                fresh_states = {}
+            if user.id not in {item.id for item in fresh_eligible} or (
+                fresh_states and is_delivery_closed(fresh_states.get(user.id))
+            ):
+                continue
             try:
                 delivered = await self._send_post(user, post)
             except Exception as exc:  # noqa: BLE001 - любая ошибка = попытка
@@ -198,7 +293,9 @@ class PostDelivery:
                 await asyncio.sleep(step)
 
         states = await self._db.get_delivery_states(post.id)
-        return all(is_delivery_closed(states.get(user.id)) for user in subscribers)
+        return all(
+            is_delivery_closed(states.get(user.id)) for user in eligible
+        )
 
     # ---------------------------------------------------------------- sending
 
@@ -343,8 +440,7 @@ class PostDelivery:
 
     # ---------------------------------------------------------------- cleanup
 
-    @staticmethod
-    def _cleanup_media(post: PendingPost) -> None:
+    def _cleanup_media(self, post: PendingPost) -> None:
         directories: set[Path] = set()
         for item in post.media:
             if not item.path:
@@ -356,7 +452,32 @@ class PostDelivery:
                 log.warning("Не удалось удалить медиа %s: %s", item.path, exc)
             directories.add(path.parent)
 
-        # Убираем опустевший каталог поста и, если он тоже пуст, каталог канала.
+        # Каталог поста мог остаться и без media_json (прерванная загрузка,
+        # недокачанные файлы): удаляем его и пустой каталог канала.
+        post_dir = (
+            self._settings.data_dir
+            / "media"
+            / str(post.channel_id)
+            / str(post.message_id)
+        )
+        directories.add(post_dir)
+        # В каталоге поста могли остаться недокачанные файлы, не попавшие в
+        # media_json: после снятия поста с очереди они уже никому не нужны.
+        if post_dir.is_dir():
+            leftovers = sorted(
+                post_dir.rglob("*"),
+                key=lambda path: len(path.parts),
+                reverse=True,
+            )
+            for leftover in leftovers:
+                try:
+                    if leftover.is_dir() and not leftover.is_symlink():
+                        leftover.rmdir()
+                    else:
+                        leftover.unlink(missing_ok=True)
+                except OSError as exc:
+                    log.debug("Не удалось удалить остаток медиа %s: %s", leftover, exc)
+
         for directory in directories:
             for candidate in (directory, directory.parent):
                 try:

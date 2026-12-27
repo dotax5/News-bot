@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -57,9 +57,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_tg_id
     ON channels(tg_id) WHERE tg_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS user_channels (
-    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-    added_at TEXT NOT NULL,
+    user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    channel_id     INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    added_at       TEXT NOT NULL,
+    min_message_id INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, channel_id)
 );
 
@@ -261,6 +262,14 @@ class Database:
             finally:
                 await self._conn.execute("PRAGMA foreign_keys=ON")
 
+        uc_columns = await self._columns("user_channels")
+        if "min_message_id" not in uc_columns:
+            log.info("Миграция: добавляю user_channels.min_message_id")
+            await self._conn.execute(
+                "ALTER TABLE user_channels "
+                "ADD COLUMN min_message_id INTEGER NOT NULL DEFAULT 0"
+            )
+
         post_columns = await self._columns("posts")
         if "notified_at" not in post_columns:
             log.info("Миграция: добавляю posts.notified_at")
@@ -342,6 +351,118 @@ class Database:
             (channel_id,),
         )
         return [_user_from_row(row) for row in rows]
+
+    async def list_subscribers_for_post(
+        self, channel_id: int, message_id: int
+    ) -> list[User]:
+        """Активные подписчики, которым пост разрешён персональным порогом."""
+        rows = await self._fetchall(
+            """
+            SELECT u.*
+            FROM users u
+            JOIN user_channels uc ON uc.user_id = u.id
+            WHERE uc.channel_id = ?
+              AND u.enabled = 1
+              AND uc.min_message_id < ?
+            ORDER BY u.id
+            """,
+            (channel_id, message_id),
+        )
+        return [_user_from_row(row) for row in rows]
+
+    async def min_active_subscription_cutoff(self, channel_id: int) -> int | None:
+        """Минимальный порог среди активных подписчиков канала.
+
+        Посты с message_id <= порога не нужны никому из активных подписчиков.
+        None означает, что активных подписчиков нет.
+        """
+        row = await self._fetchone(
+            """
+            SELECT MIN(uc.min_message_id) AS min_cutoff, COUNT(*) AS n
+            FROM user_channels uc
+            JOIN users u ON u.id = uc.user_id
+            WHERE uc.channel_id = ? AND u.enabled = 1
+            """,
+            (channel_id,),
+        )
+        if row is None or not row["n"]:
+            return None
+        return int(row["min_cutoff"] or 0)
+
+    async def begin_user_reset(self, user_id: int) -> None:
+        """Начинает персональный сброс: сразу блокирует доставку пользователю."""
+        now = iso_utc(utcnow())
+        reason = "Сброшено командой /resume"
+        async with self._lock:
+            try:
+                await self.conn.execute(
+                    "UPDATE users SET enabled = 0 WHERE id = ?", (user_id,)
+                )
+                await self.conn.execute(
+                    """
+                    UPDATE post_deliveries
+                    SET closed_at = COALESCE(closed_at, ?),
+                        last_error = COALESCE(last_error, ?)
+                    WHERE user_id = ?
+                      AND delivered_at IS NULL
+                      AND closed_at IS NULL
+                    """,
+                    (now, reason, user_id),
+                )
+                await self.conn.commit()
+            except Exception:
+                await self.conn.rollback()
+                raise
+
+    async def finish_user_reset(
+        self, user_id: int, cutoffs: Mapping[int, int]
+    ) -> None:
+        """Завершает сброс: ставит персональные пороги и включает уведомления."""
+        async with self._lock:
+            try:
+                for channel_id, cutoff in cutoffs.items():
+                    await self.conn.execute(
+                        """
+                        UPDATE user_channels
+                        SET min_message_id = MAX(min_message_id, ?)
+                        WHERE user_id = ? AND channel_id = ?
+                        """,
+                        (max(0, int(cutoff)), user_id, channel_id),
+                    )
+                await self.conn.execute(
+                    "UPDATE users SET enabled = 1 WHERE id = ?", (user_id,)
+                )
+                # Если все активные подписчики уже отсекли старые сообщения,
+                # курсор канала можно безопасно перевести вперёд: никому из
+                # активных эти посты не нужны. При паузе пользователь при
+                # следующем /resume сам получит новый персональный порог.
+                for channel_id in cutoffs:
+                    row = await self._fetchone(
+                        """
+                        SELECT MIN(uc.min_message_id) AS min_cutoff, COUNT(*) AS n
+                        FROM user_channels uc
+                        JOIN users u ON u.id = uc.user_id
+                        WHERE uc.channel_id = ? AND u.enabled = 1
+                        """,
+                        (channel_id,),
+                    )
+                    if row is None or not row["n"]:
+                        continue
+                    min_cutoff = int(row["min_cutoff"] or 0)
+                    if min_cutoff <= 0:
+                        continue
+                    await self.conn.execute(
+                        """
+                        UPDATE channels
+                        SET last_message_id = MAX(last_message_id, ?)
+                        WHERE id = ?
+                        """,
+                        (min_cutoff, channel_id),
+                    )
+                await self.conn.commit()
+            except Exception:
+                await self.conn.rollback()
+                raise
 
     # --------------------------------------------------------------- channels
 
@@ -503,13 +624,34 @@ class Database:
         # Сначала переносим подписки и посты, затем удаляем дубликаты:
         # каскад FK не должен унести дочерние строки удаляемого канала.
         for dup in (row for row in rows if row.id != canonical.id):
-            await self.conn.execute(
+            dup_subscriptions = await self._fetchall(
                 """
-                INSERT OR IGNORE INTO user_channels (user_id, channel_id, added_at)
-                SELECT user_id, ?, added_at FROM user_channels WHERE channel_id = ?
+                SELECT user_id, added_at, min_message_id
+                FROM user_channels
+                WHERE channel_id = ?
                 """,
-                (canonical.id, dup.id),
+                (dup.id,),
             )
+            for subscription in dup_subscriptions:
+                await self.conn.execute(
+                    """
+                    INSERT INTO user_channels
+                        (user_id, channel_id, added_at, min_message_id)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(user_id, channel_id) DO UPDATE SET
+                        added_at = MIN(user_channels.added_at, excluded.added_at),
+                        min_message_id = MAX(
+                            user_channels.min_message_id,
+                            excluded.min_message_id
+                        )
+                    """,
+                    (
+                        subscription["user_id"],
+                        canonical.id,
+                        subscription["added_at"],
+                        subscription["min_message_id"],
+                    ),
+                )
             await self.conn.execute(
                 "DELETE FROM user_channels WHERE channel_id = ?", (dup.id,)
             )
@@ -767,7 +909,8 @@ class Database:
     async def list_user_channels_with_status(self, user_id: int) -> list[UserChannel]:
         rows = await self._fetchall(
             """
-            SELECT c.*, (SELECT MAX(p.posted_at) FROM posts p WHERE p.channel_id = c.id) AS last_post_at
+            SELECT c.*, uc.min_message_id AS min_message_id,
+                   (SELECT MAX(p.posted_at) FROM posts p WHERE p.channel_id = c.id) AS last_post_at
             FROM channels c
             JOIN user_channels uc ON uc.channel_id = c.id
             WHERE uc.user_id = ?
@@ -776,9 +919,26 @@ class Database:
             (user_id,),
         )
         return [
-            UserChannel(channel=_channel_from_row(row), last_post_at=row["last_post_at"])
+            UserChannel(
+                channel=_channel_from_row(row),
+                last_post_at=row["last_post_at"],
+                min_message_id=int(row["min_message_id"] or 0),
+            )
             for row in rows
         ]
+
+    async def known_channel_message_id(self, channel_id: int) -> int:
+        """Максимальный известный ID сообщения канала без обращения к Telegram."""
+        row = await self._fetchone(
+            """
+            SELECT MAX(
+                COALESCE((SELECT last_message_id FROM channels WHERE id = ?), 0),
+                COALESCE((SELECT MAX(message_id) FROM posts WHERE channel_id = ?), 0)
+            ) AS value
+            """,
+            (channel_id, channel_id),
+        )
+        return int(row["value"] or 0) if row else 0
 
     async def find_user_channel_by_ref(self, user_id: int, raw: str) -> Channel | None:
         try:
@@ -998,6 +1158,14 @@ class Database:
               AND p.notified_at IS NULL
               AND p.has_media = 1
               AND p.media_json IS NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM user_channels uc
+                  JOIN users u ON u.id = uc.user_id
+                  WHERE uc.channel_id = p.channel_id
+                    AND u.enabled = 1
+                    AND uc.min_message_id < p.message_id
+              )
             ORDER BY p.posted_at, p.id
             """,
             (channel_id,),

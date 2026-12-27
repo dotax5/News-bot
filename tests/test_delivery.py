@@ -675,6 +675,120 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.sent, [])
         self.assertEqual(await self.db.list_pending_posts(), [])
 
+    async def test_resume_cutoff_skips_old_post_only_for_reset_user(self) -> None:
+        resettled = await self._subscribe(111)
+        other = await self._subscribe(222)
+        await self._insert_post(5, "Старая новость")
+
+        await self.db.begin_user_reset(resettled.id)
+        await self.db.finish_user_reset(resettled.id, {self.channel.id: 5})
+        bot = FakeBot()
+        delivery = self._delivery(bot)
+
+        self.assertEqual(await delivery.deliver_pending(), 1)
+        self.assertEqual([chat_id for chat_id, _ in bot.sent], [222])
+        self.assertEqual(await self.db.list_pending_posts(), [])
+
+        await self._insert_post(6, "Новая после сброса")
+        self.assertEqual(await delivery.deliver_pending(), 1)
+        self.assertEqual(
+            [chat_id for chat_id, _ in bot.sent], [222, 111, 222]
+        )
+        self.assertTrue(all("Новая после сброса" in text for _, text in bot.sent[1:]))
+        items_reset = await self.db.list_user_channels_with_status(resettled.id)
+        items_other = await self.db.list_user_channels_with_status(other.id)
+        self.assertEqual(items_reset[0].min_message_id, 5)
+        self.assertEqual(items_other[0].min_message_id, 0)
+
+    async def test_resume_keeps_media_needed_by_other_user(self) -> None:
+        resettled = await self._subscribe(111)
+        other = await self._subscribe(222)
+        await self._insert_post(5, "С медиа", has_media=True)
+        post_dir = (
+            Path(self._tmp.name)
+            / "media"
+            / str(self.channel.id)
+            / "5"
+        )
+        post_dir.mkdir(parents=True)
+        path = post_dir / "photo.jpg"
+        path.write_bytes(b"media")
+        await self.db.set_post_media(
+            self.channel.id, 5, (MediaItem(kind="photo", path=str(path), size=5),)
+        )
+
+        await self.db.begin_user_reset(resettled.id)
+        await self.db.finish_user_reset(resettled.id, {self.channel.id: 5})
+        bot = FakeBot()
+        delivery = self._delivery(bot)
+
+        self.assertEqual(await delivery.finalize_drained_pending(), 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(len(await self.db.list_pending_posts()), 1)
+
+        self.assertEqual(await delivery.deliver_pending(), 1)
+        self.assertEqual([chat_id for chat_id, _ in bot.photos], [222])
+        self.assertEqual(bot.sent, [])
+        self.assertFalse(path.exists())
+        self.assertFalse(post_dir.exists())
+        self.assertEqual(await self.db.list_pending_posts(), [])
+        items_other = await self.db.list_user_channels_with_status(other.id)
+        self.assertEqual(items_other[0].min_message_id, 0)
+
+    async def test_reset_users_without_recipients_cleanup_unprepared_media(self) -> None:
+        first = await self._subscribe(111)
+        second = await self._subscribe(222)
+        await self._insert_post(5, "Недокачанное", has_media=True)
+        post_dir = (
+            Path(self._tmp.name)
+            / "media"
+            / str(self.channel.id)
+            / "5"
+        )
+        post_dir.mkdir(parents=True)
+        partial = post_dir / "partial.bin"
+        partial.write_bytes(b"part")
+
+        for user in (first, second):
+            await self.db.begin_user_reset(user.id)
+            await self.db.finish_user_reset(user.id, {self.channel.id: 5})
+
+        bot = FakeBot()
+        delivery = self._delivery(bot)
+
+        self.assertEqual(await delivery.finalize_drained_pending(), 1)
+        self.assertEqual(bot.sent, [])
+        self.assertEqual(bot.send_calls, [])
+        self.assertFalse(partial.exists())
+        self.assertFalse(post_dir.exists())
+        self.assertEqual(await self.db.list_pending_posts(), [])
+
+    async def test_reset_during_pass_stops_sending_to_that_user(self) -> None:
+        first = await self._subscribe(111)
+        second = await self._subscribe(222)
+        await self._insert_post(1, "Новость")
+        bot = FakeBot()
+        original_send = bot.send_message
+
+        async def send_and_reset(chat_id: int, text: str, **kwargs) -> None:
+            await original_send(chat_id, text, **kwargs)
+            if chat_id == 111:
+                await self.db.begin_user_reset(second.id)
+
+        bot.send_message = send_and_reset  # type: ignore[method-assign]
+        delivery = self._delivery(bot)
+
+        await delivery.deliver_pending()
+        self.assertEqual([chat_id for chat_id, _ in bot.sent], [111])
+
+        # Второй пользователь уже отключён и закрыт: на следующем проходе
+        # пост снимается без повторной отправки.
+        self.assertEqual(await delivery.deliver_pending(), 1)
+        self.assertEqual([chat_id for chat_id, _ in bot.sent], [111])
+        self.assertEqual(await self.db.list_pending_posts(), [])
+        self.assertTrue(first.enabled)
+        self.assertFalse((await self.db.get_user(222)).enabled)
+
     async def test_flood_wait_is_retried_once(self) -> None:
         await self._subscribe(111)
         await self._insert_post()

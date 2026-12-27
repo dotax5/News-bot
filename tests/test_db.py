@@ -793,6 +793,14 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(user.username, "legacy")
         self.assertTrue(user.enabled)
         self.assertEqual(await self.db.count_user_channels(user.id), 1)
+        cursor = await self.db.conn.execute("PRAGMA table_info(user_channels)")
+        uc_columns = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        self.assertIn("min_message_id", uc_columns)
+        self.assertEqual(
+            (await self.db.list_user_channels_with_status(user.id))[0].min_message_id,
+            0,
+        )
 
         cursor = await self.db.conn.execute("PRAGMA table_info(users)")
         columns = {row["name"] for row in await cursor.fetchall()}
@@ -915,6 +923,106 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending[0].mirror_message_ids, ())
         self.assertEqual(pending[0].media_state, "pending")
         self.assertTrue(pending[0].has_media)
+
+    async def test_user_reset_cutoffs_are_personal_and_safe_for_cursor(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        alice = await self.db.ensure_user(100, "alice", "Alice", now=now)
+        bob = await self.db.ensure_user(200, "bob", "Bob", now=now)
+        channel, _ = await self.db.add_or_update_channel(
+            ChannelInfo(key="@test", tg_id=-1001, username="test", title="Тест")
+        )
+        await self.db.subscribe(alice.id, channel.id)
+        await self.db.subscribe(bob.id, channel.id)
+
+        await self.db.begin_user_reset(alice.id)
+        self.assertFalse((await self.db.get_user(100)).enabled)
+        self.assertTrue((await self.db.get_user(200)).enabled)
+        await self.db.finish_user_reset(alice.id, {channel.id: 10})
+
+        self.assertTrue((await self.db.get_user(100)).enabled)
+        alice_items = await self.db.list_user_channels_with_status(alice.id)
+        bob_items = await self.db.list_user_channels_with_status(bob.id)
+        self.assertEqual(alice_items[0].min_message_id, 10)
+        self.assertEqual(bob_items[0].min_message_id, 0)
+        # Боб ещё не сбрасывался: его старые посты нельзя пропускать.
+        row = await self.db._fetchone(
+            "SELECT last_message_id FROM channels WHERE id = ?", (channel.id,)
+        )
+        assert row is not None
+        self.assertEqual(row["last_message_id"], 0)
+
+        await self.db.begin_user_reset(bob.id)
+        await self.db.finish_user_reset(bob.id, {channel.id: 20})
+        row = await self.db._fetchone(
+            "SELECT last_message_id FROM channels WHERE id = ?", (channel.id,)
+        )
+        assert row is not None
+        # Алисе ещё нужны 11..20, поэтому курсор можно поднять только до 10.
+        self.assertEqual(row["last_message_id"], 10)
+
+        self.assertEqual(
+            await self.db.list_subscribers_for_post(channel.id, 10),
+            [],
+        )
+        self.assertEqual(
+            [user.id for user in await self.db.list_subscribers_for_post(channel.id, 11)],
+            [alice.id],
+        )
+        self.assertEqual(
+            {user.id for user in await self.db.list_subscribers_for_post(channel.id, 21)},
+            {alice.id, bob.id},
+        )
+
+        await self.db.set_user_enabled(alice.id, False)
+        await self.db.finish_user_reset(bob.id, {channel.id: 20})
+        row = await self.db._fetchone(
+            "SELECT last_message_id FROM channels WHERE id = ?", (channel.id,)
+        )
+        assert row is not None
+        self.assertEqual(row["last_message_id"], 20)
+        self.assertEqual(
+            [user.id for user in await self.db.list_subscribers_for_post(channel.id, 21)],
+            [bob.id],
+        )
+
+    async def test_merge_preserves_subscription_cutoff(self) -> None:
+        now = datetime(2026, 11, 7, 6, 0, tzinfo=UTC)
+        user = await self.db.ensure_user(100, "tester", "Test", now=now)
+        old_channel, _ = await self.db.add_or_update_channel(
+            ChannelInfo(key="id:-100777", tg_id=-100777, username=None, title="Old")
+        )
+        await self.db.conn.execute(
+            """
+            INSERT INTO channels (key, tg_id, username, title, source, created_at)
+            VALUES ('@new', NULL, 'new', 'New', 'user', ?)
+            """,
+            (iso_utc(now),),
+        )
+        await self.db.conn.commit()
+        row = await self.db._fetchone("SELECT id FROM channels WHERE key = '@new'")
+        assert row is not None
+        new_id = int(row["id"])
+        await self.db.subscribe(user.id, old_channel.id)
+        await self.db.subscribe(user.id, new_id)
+        await self.db.conn.execute(
+            "UPDATE user_channels SET min_message_id = 7 WHERE user_id = ? AND channel_id = ?",
+            (user.id, old_channel.id),
+        )
+        await self.db.conn.execute(
+            "UPDATE user_channels SET min_message_id = 9 WHERE user_id = ? AND channel_id = ?",
+            (user.id, new_id),
+        )
+        await self.db.conn.commit()
+
+        merged, known = await self.db.add_or_update_channel(
+            ChannelInfo(key="@new", tg_id=-100777, username="new", title="New")
+        )
+        self.assertTrue(known)
+        assert merged.id == new_id
+        items = await self.db.list_user_channels_with_status(user.id)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].min_message_id, 9)
+        self.assertEqual(merged.last_message_id, 0)
 
     async def test_post_mirror_state(self) -> None:
         now = datetime(2026, 11, 7, 8, 0, tzinfo=UTC)

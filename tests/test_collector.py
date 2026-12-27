@@ -824,5 +824,156 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.read_calls, 2)
 
 
+    async def test_reset_user_skips_old_posts_for_reset_user_only(self) -> None:
+        other = await self.db.ensure_user(200, "other", "Other", now=self.now)
+        await self.db.subscribe(other.id, self.channel.id)
+        client = FakeTelethonClient(
+            [FakeMessage(1, "Первая", self.now - timedelta(hours=2))]
+        )
+        collector = self._collector(client)
+
+        await collector.collect_once()
+        self.assertEqual({chat_id for chat_id, _ in self.bot.sent}, {100, 200})
+        self.bot.sent.clear()
+
+        # Пока сборщик отставал, в канале вышли два поста.
+        client.push(FakeMessage(5, "Старый долг", self.now - timedelta(hours=1)))
+        client.push(FakeMessage(6, "Ещё старый", self.now - timedelta(minutes=30)))
+        await collector.reset_user(self.user.id)
+        await collector.collect_once()
+
+        # Второй подписчик получает бэклог, сброшенный — нет.
+        self.assertEqual(
+            [chat_id for chat_id, _ in self.bot.sent], [200, 200]
+        )
+        self.assertTrue(
+            all("Старый" in text or "старый" in text for _, text in self.bot.sent)
+        )
+        self.bot.sent.clear()
+
+        client.push(FakeMessage(7, "После сброса", self.now))
+        await collector.collect_once()
+
+        self.assertEqual(
+            {chat_id for chat_id, _ in self.bot.sent}, {100, 200}
+        )
+        self.assertTrue(
+            all("После сброса" in text for _, text in self.bot.sent)
+        )
+
+    async def test_reset_user_fast_forwards_cursor_when_alone(self) -> None:
+        client = FakeTelethonClient(
+            [FakeMessage(1, "Первая", self.now - timedelta(hours=2))]
+        )
+        collector = self._collector(client)
+        await collector.collect_once()
+        self.bot.sent.clear()
+
+        client.push(FakeMessage(5, "Пропуск", self.now - timedelta(hours=1)))
+        client.push(FakeMessage(6, "Пропуск 2", self.now - timedelta(minutes=30)))
+        await collector.reset_user(self.user.id)
+
+        channel = await self.db.find_user_channel_by_ref(self.user.id, "@test")
+        assert channel is not None
+        self.assertEqual(channel.last_message_id, 6)
+        self.assertEqual(await collector.collect_once(), 0)
+        self.assertEqual(self.bot.sent, [])
+        row = await self.db._fetchone(
+            """
+            SELECT COUNT(*) AS n FROM posts
+            WHERE channel_id = ? AND message_id IN (5, 6)
+            """,
+            (self.channel.id,),
+        )
+        assert row is not None
+        self.assertEqual(row["n"], 0)
+
+        client.push(FakeMessage(7, "После сброса", self.now))
+        await collector.collect_once()
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertIn("После сброса", self.bot.sent[0][1])
+
+    async def test_reset_user_snapshot_failure_leaves_user_paused(self) -> None:
+        client = FakeTelethonClient(
+            [FakeMessage(1, "Первая", self.now - timedelta(hours=2))]
+        )
+        original_get_messages = client.get_messages
+        fail_snapshot = True
+
+        async def flaky_get_messages(entity, limit=20, *, ids=None):
+            nonlocal fail_snapshot
+            if ids is None and limit == 1 and fail_snapshot:
+                fail_snapshot = False
+                raise ConnectionError("offline")
+            return await original_get_messages(entity, limit, ids=ids)
+
+        client.get_messages = flaky_get_messages  # type: ignore[method-assign]
+        collector = self._collector(client)
+        await collector.collect_once()
+        self.bot.sent.clear()
+        client.push(FakeMessage(5, "Пропущенный", self.now - timedelta(minutes=10)))
+
+        with self.assertRaises(ConnectionError):
+            await collector.reset_user(self.user.id)
+
+        self.assertFalse((await self.db.get_user(100)).enabled)
+        await collector.collect_once()
+        self.assertEqual(self.bot.sent, [])
+        self.assertEqual(await self.db.list_pending_posts(), [])
+
+        # Повтор команды доводит сброс до конца и не шлёт старый пост.
+        await collector.reset_user(self.user.id)
+        self.assertTrue((await self.db.get_user(100)).enabled)
+        self.assertEqual(self.bot.sent, [])
+
+        client.push(FakeMessage(6, "После повтора", self.now))
+        await collector.collect_once()
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertIn("После повтора", self.bot.sent[0][1])
+
+    async def test_reset_user_skips_media_for_future_unneeded_post(self) -> None:
+        await self.db.insert_posts(
+            self.channel.id,
+            [
+                NewPost(
+                    message_id=5,
+                    source_message_ids=(5,),
+                    text="Старое медиа",
+                    posted_at=(self.now - timedelta(minutes=10)).isoformat(),
+                    url="https://t.me/test/5",
+                    has_media=True,
+                )
+            ],
+            notify=False,
+        )
+        post_dir = (
+            Path(self._tmp.name) / "media" / str(self.channel.id) / "5"
+        )
+        post_dir.mkdir(parents=True)
+        partial = post_dir / "partial.bin"
+        partial.write_bytes(b"part")
+        await self.db.begin_user_reset(self.user.id)
+        await self.db.finish_user_reset(self.user.id, {self.channel.id: 5})
+
+        client = FakeTelethonClient(
+            [
+                FakeMessage(
+                    5,
+                    "Старое медиа",
+                    self.now - timedelta(minutes=10),
+                    media=MessageMediaPhoto(photo=None),
+                )
+            ]
+        )
+        collector = self._collector(client)
+        await collector.collect_once()
+
+        self.assertEqual(client.download_calls, [])
+        self.assertFalse(partial.exists())
+        self.assertFalse(post_dir.exists())
+        self.assertEqual(await self.db.list_pending_posts(), [])
+        self.assertEqual(self.bot.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()

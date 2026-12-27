@@ -92,7 +92,7 @@ async def main() -> None:
             collector.set_delivery(delivery)
 
         dispatcher = Dispatcher()
-        dispatcher.include_router(build_router(db, settings, collector))
+        dispatcher.include_router(build_router(db, settings, collector, delivery))
         await bot.set_my_commands(bot_commands())
 
         # Если прошлый запуск прервался между сбором поста и рассылкой,
