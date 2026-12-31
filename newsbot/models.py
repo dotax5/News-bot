@@ -47,6 +47,7 @@ class UserChannel:
     channel: Channel
     last_post_at: str | None
     min_message_id: int = 0
+    muted_until: str | None = None
 
 
 @dataclass(slots=True, frozen=True)

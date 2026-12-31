@@ -198,10 +198,10 @@ class PostDelivery:
                 )
             elif user_id not in eligible_ids:
                 await self._db.close_delivery(
-                    post.id, user_id, "Пост старше /resume"
+                    post.id, user_id, "Канал заглушён или пост старше /resume"
                 )
                 log.info(
-                    "Подписчик %s сбросил старые посты — закрываю пару для %s/%s",
+                    "Подписчику %s пост не нужен (mute или /resume): %s/%s",
                     user_id,
                     post.channel_username or post.channel_id,
                     post.message_id,
