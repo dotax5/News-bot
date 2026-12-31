@@ -199,6 +199,8 @@ python main.py
 | `TELEGRAM_SESSION` | — | Строка сессии из `login.py` |
 | `TELEGRAM_SESSION_PATH` | `data/newsbot.session` | Файл сессии, если строка не задана |
 | `DATABASE_PATH` | `data/newsbot.sqlite3` | Путь к SQLite |
+| `BACKUP_DIR` | `data/backups` | Куда складывать резервные копии БД |
+| `BACKUP_KEEP` | `14` | Сколько последних копий хранить |
 | `DISPLAY_TIMEZONE` | `Europe/Moscow` | Часовой пояс для времени в сообщениях |
 | `SOURCE_CHANNELS` | пусто | Каналы через запятую/пробел |
 | `AUTO_SUBSCRIBE_ENV_CHANNELS` | `true` | Подписывать новых пользователей на `SOURCE_CHANNELS` |
@@ -213,6 +215,7 @@ python main.py
 ## Данные и логи
 
 - `data/newsbot.sqlite3` — база (WAL-режим).
+- `data/backups/` — сжатые резервные копии базы (`scripts/backup_db.py`).
 - `data/newsbot.log` — лог с ротацией (5 МБ × 3).
 - `data/newsbot.session` — файловая сессия, если используется.
 - `data/media/` — временные скачанные медиафайлы (удаляются после рассылки;
@@ -252,6 +255,89 @@ Environment=PYTHONUNBUFFERED=1
 WantedBy=multi-user.target
 ```
 
+## Резервные копии базы
+
+Скрипт `scripts/backup_db.py` делает консистентный снимок SQLite через штатный
+backup API, поэтому **бот можно не останавливать**. Копия проверяется
+`PRAGMA integrity_check`, сжимается в gzip и сохраняется в `data/backups/` с именем
+`newsbot-ГГГГММДД-ЧЧММСС.sqlite3.gz` (время UTC). Старые копии удаляются: по
+умолчанию хранятся последние 14.
+
+```bash
+.venv/bin/python scripts/backup_db.py
+# другой каталог или глубина хранения:
+.venv/bin/python scripts/backup_db.py --backup-dir /mnt/backups --keep 30
+```
+
+Пути и глубину можно задать в `.env` через `BACKUP_DIR` и `BACKUP_KEEP`; флаги
+`--db`, `--backup-dir`, `--keep` их переопределяют. Скрипт ничего не пишет в лог
+бота — cron/systemd перенаправляют его вывод.
+
+### Ежедневный запуск
+
+Пример для cron (каждый день в 04:30 по времени сервера):
+
+```cron
+30 4 * * * cd /opt/newsbot && .venv/bin/python scripts/backup_db.py >> data/backup.log 2>&1
+```
+
+Для Docker:
+
+```cron
+30 4 * * * cd /opt/newsbot && docker compose exec -T newsbot python scripts/backup_db.py >> data/backup.log 2>&1
+```
+
+Либо systemd timer:
+
+```ini
+# /etc/systemd/system/newsbot-backup.service
+[Unit]
+Description=News Bot database backup
+
+[Service]
+Type=oneshot
+User=newsbot
+WorkingDirectory=/opt/newsbot
+ExecStart=/opt/newsbot/.venv/bin/python /opt/newsbot/scripts/backup_db.py
+```
+
+```ini
+# /etc/systemd/system/newsbot-backup.timer
+[Unit]
+Description=Daily News Bot database backup
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now newsbot-backup.timer
+```
+
+### Восстановление
+
+1. Остановите бота (`systemctl stop newsbot` или `docker compose down`).
+2. Подмените базу и **обязательно удалите старые `-wal`/`-shm`**, иначе SQLite
+   применит журнал от прежней базы:
+
+```bash
+cd /opt/newsbot
+gunzip -c data/backups/newsbot-20261231-043000.sqlite3.gz > data/newsbot.sqlite3.restore
+mv data/newsbot.sqlite3.restore data/newsbot.sqlite3
+rm -f data/newsbot.sqlite3-wal data/newsbot.sqlite3-shm
+```
+
+3. Запустите бота и проверьте лог.
+
+Скрипт не делает автовосстановление намеренно. Медиа (`data/media/`) и файл сессии
+в бэкап не входят. Копии лежат локально рядом с базой, поэтому для защиты от потери
+диска периодически копируйте `data/backups/` на другой носитель.
+
 ## Проверка
 
 ```bash
@@ -261,10 +347,10 @@ python -m compileall -q main.py login.py newsbot tests
 ruff check main.py login.py newsbot tests   # если установлен ruff
 ```
 
-81 тест покрывает разбор ссылок, форматирование, рендер сообщения о посте, работу с БД,
-миграцию старой схемы, сборщик (включая альбомы и лимит 200 МБ), скачивание медиа заранее
-и моментальную рассылку текста, фото, видео и альбомов с текстовым fallback (пауза,
-блокировка бота, flood wait).
+109 тестов покрывают разбор ссылок, форматирование, рендер сообщения о посте, работу с БД,
+миграцию старой схемы, сборщик (включая альбомы и лимит 200 МБ), скачивание медиа заранее,
+моментальную рассылку текста, фото, видео и альбомов с текстовым fallback (пауза,
+блокировка бота, flood wait), а также резервное копирование базы и ротацию копий.
 
 ## Частые проблемы
 
@@ -318,5 +404,6 @@ Telegram ограничил частоту запросов. Бот подожд
   остатки автоматически вычищаются при запуске бота.
 - Приватные инвайт-ссылки не поддерживаются.
 - `.env`, строку сессии и `data/` нельзя публиковать: это доступ к боту и аккаунту.
-- Бот не является архиватором: храните резервные копии `data/newsbot.sqlite3`, если
-  история постов важна.
+- Резервные копии БД делает `scripts/backup_db.py` (см. раздел выше), но они лежат
+  локально в `data/backups/`; для защиты от потери диска копируйте их на другой
+  носитель. Медиа и файл сессии в бэкап не входят.
