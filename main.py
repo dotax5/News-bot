@@ -7,12 +7,14 @@ import logging
 import signal
 import sys
 from logging.handlers import RotatingFileHandler
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramUnauthorizedError
 
+from newsbot.backup import run_backup_scheduler
 from newsbot.bot import bot_commands, build_router
 from newsbot.collector import CollectorError, NewsCollector
 from newsbot.config import ConfigError, Settings, load_settings
@@ -119,6 +121,20 @@ async def main() -> None:
         ]
         if collector is not None:
             tasks.append(asyncio.create_task(collector.run(stop_event), name="collector"))
+        if settings.backup.enabled:
+            tasks.append(
+                asyncio.create_task(
+                    run_backup_scheduler(
+                        settings.database_path,
+                        settings.backup.directory,
+                        settings.backup.keep,
+                        settings.backup.daily_at,
+                        ZoneInfo(settings.display_timezone),
+                        stop_event,
+                    ),
+                    name="backups",
+                )
+            )
         stop_task = asyncio.create_task(stop_event.wait(), name="stop")
 
         done, _ = await asyncio.wait(

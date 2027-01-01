@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import gzip
+import logging
 import os
 import shutil
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from dotenv import load_dotenv
+from .config import (
+    BASE_DIR,
+    DEFAULT_BACKUP_KEEP,
+    DEFAULT_DB_PATH,
+    ConfigError,
+    load_backup_settings,
+)
 
-from .config import BASE_DIR, DEFAULT_DB_PATH
-
-DEFAULT_BACKUP_DIR = BASE_DIR / "data" / "backups"
-DEFAULT_BACKUP_KEEP = 14
 BACKUP_GLOB = "newsbot-*.sqlite3.gz"
 BUSY_TIMEOUT_SECONDS = 30
+
+log = logging.getLogger(__name__)
 
 
 class BackupError(RuntimeError):
@@ -152,17 +159,98 @@ def _resolve_path(raw: str | None, default: Path) -> Path:
     return path if path.is_absolute() else (BASE_DIR / path).resolve()
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
+def next_backup_at(now: datetime, daily_at: time, tz: ZoneInfo) -> datetime:
+    """Ближайший будущий запуск в заданном времени и часовом поясе."""
+    local_now = now.astimezone(tz)
+    candidate = datetime.combine(local_now.date(), daily_at, tzinfo=tz)
+    if candidate <= local_now:
+        candidate = datetime.combine(
+            local_now.date() + timedelta(days=1), daily_at, tzinfo=tz
+        )
+    return candidate.astimezone(UTC)
+
+
+def _last_due_at(now: datetime, daily_at: time, tz: ZoneInfo) -> datetime:
+    local_now = now.astimezone(tz)
+    candidate = datetime.combine(local_now.date(), daily_at, tzinfo=tz)
+    if candidate > local_now:
+        candidate = datetime.combine(
+            local_now.date() - timedelta(days=1), daily_at, tzinfo=tz
+        )
+    return candidate.astimezone(UTC)
+
+
+def needs_catch_up_backup(
+    now: datetime, daily_at: time, tz: ZoneInfo, backup_dir: Path
+) -> bool:
+    """True, если после последнего планового времени копии ещё не было."""
+    latest: float | None = None
+    if backup_dir.is_dir():
+        for path in backup_dir.glob(BACKUP_GLOB):
+            if not path.is_file():
+                continue
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if latest is None or mtime > latest:
+                latest = mtime
+    if latest is None:
+        return True
+    due = _last_due_at(now, daily_at, tz).timestamp()
+    return latest < due
+
+
+async def _run_scheduled_backup(
+    db_path: Path,
+    backup_dir: Path,
+    keep: int,
+    backup_fn: Callable[[Path, Path, int], BackupResult],
+) -> None:
     try:
-        value = int(raw)
-    except ValueError as exc:
-        raise BackupError(f"{name} должно быть целым числом, получено: {raw!r}") from exc
-    if value < 1:
-        raise BackupError(f"{name} должно быть >= 1, получено: {value}")
-    return value
+        result = await asyncio.to_thread(backup_fn, db_path, backup_dir, keep)
+    except Exception:
+        log.exception("Не удалось создать ежедневную резервную копию базы")
+        return
+    log.info(
+        "Резервная копия создана: %s (%s), удалено старых: %d",
+        result.path,
+        _human_size(result.size),
+        len(result.removed),
+    )
+
+
+async def run_backup_scheduler(
+    db_path: Path,
+    backup_dir: Path,
+    keep: int,
+    daily_at: time,
+    tz: ZoneInfo,
+    stop_event: asyncio.Event,
+    *,
+    backup_fn: Callable[[Path, Path, int], BackupResult] = backup_database,
+    now_fn: Callable[[], datetime] | None = None,
+) -> None:
+    """Ежедневный бэкап по расписанию, пока работает бот."""
+    clock = now_fn or (lambda: datetime.now(UTC))
+    if needs_catch_up_backup(clock(), daily_at, tz, backup_dir):
+        log.info("Свежего планового бэкапа нет — создаю сразу при запуске")
+        await _run_scheduled_backup(db_path, backup_dir, keep, backup_fn)
+    while not stop_event.is_set():
+        now = clock()
+        next_run = next_backup_at(now, daily_at, tz)
+        delay = max((next_run - now).total_seconds(), 0.0)
+        log.info(
+            "Следующий бэкап базы: %s",
+            next_run.astimezone(tz).strftime("%d.%m.%Y %H:%M"),
+        )
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+        except TimeoutError:
+            pass
+        else:
+            return
+        await _run_scheduled_backup(db_path, backup_dir, keep, backup_fn)
 
 
 def _positive_int(raw: str) -> int:
@@ -205,20 +293,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    load_dotenv(BASE_DIR / ".env")
     args = build_parser().parse_args(argv)
     try:
+        backup_settings = load_backup_settings()
         db_path = _resolve_path(args.db or os.getenv("DATABASE_PATH"), DEFAULT_DB_PATH)
-        backup_dir = _resolve_path(
-            args.backup_dir or os.getenv("BACKUP_DIR"), DEFAULT_BACKUP_DIR
-        )
-        keep = (
-            args.keep
-            if args.keep is not None
-            else _env_int("BACKUP_KEEP", DEFAULT_BACKUP_KEEP)
-        )
+        backup_dir = _resolve_path(args.backup_dir, backup_settings.directory)
+        keep = args.keep if args.keep is not None else backup_settings.keep
         result = backup_database(db_path, backup_dir, keep)
-    except BackupError as exc:
+    except (BackupError, ConfigError) as exc:
         print(f"Ошибка резервного копирования: {exc}", file=sys.stderr)
         return 1
 

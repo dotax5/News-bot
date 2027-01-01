@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import time
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -13,10 +14,21 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "newsbot.sqlite3"
 DEFAULT_SESSION_PATH = BASE_DIR / "data" / "newsbot.session"
+DEFAULT_BACKUP_DIR = BASE_DIR / "data" / "backups"
+DEFAULT_BACKUP_KEEP = 14
+DEFAULT_BACKUP_TIME = time(4, 30)
 
 
 class ConfigError(RuntimeError):
     """Ошибка конфигурации, которую нужно показать пользователю."""
+
+
+@dataclass(frozen=True, slots=True)
+class BackupSettings:
+    enabled: bool = True
+    daily_at: time = DEFAULT_BACKUP_TIME
+    directory: Path = DEFAULT_BACKUP_DIR
+    keep: int = DEFAULT_BACKUP_KEEP
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +45,7 @@ class Settings:
     source_channels: tuple[str, ...]
     auto_subscribe_env_channels: bool
     log_level: str
+    backup: BackupSettings = field(default_factory=BackupSettings)
 
     @property
     def collector_enabled(self) -> bool:
@@ -73,6 +86,29 @@ def _resolve_path(raw: str, default: Path) -> Path:
         return default
     path = Path(raw.strip()).expanduser()
     return path if path.is_absolute() else (BASE_DIR / path).resolve()
+
+
+def _backup_settings_from_env() -> BackupSettings:
+    raw_time = os.getenv("BACKUP_TIME", "").strip() or DEFAULT_BACKUP_TIME.strftime(
+        "%H:%M"
+    )
+    match = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", raw_time)
+    if match is None:
+        raise ConfigError(
+            f"BACKUP_TIME должно быть в формате ЧЧ:ММ, получено: {raw_time!r}"
+        )
+    return BackupSettings(
+        enabled=_env_bool("BACKUP_ENABLED", True),
+        daily_at=time(int(match[1]), int(match[2])),
+        directory=_resolve_path(os.getenv("BACKUP_DIR", ""), DEFAULT_BACKUP_DIR),
+        keep=_env_int("BACKUP_KEEP", DEFAULT_BACKUP_KEEP, 1),
+    )
+
+
+def load_backup_settings() -> BackupSettings:
+    """Настройки бэкапов без проверки BOT_TOKEN — нужны и ручному скрипту."""
+    load_dotenv(BASE_DIR / ".env")
+    return _backup_settings_from_env()
 
 
 def load_settings() -> Settings:
@@ -128,4 +164,5 @@ def load_settings() -> Settings:
         source_channels=_split_list(os.getenv("SOURCE_CHANNELS", "")),
         auto_subscribe_env_channels=_env_bool("AUTO_SUBSCRIBE_ENV_CHANNELS", True),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        backup=_backup_settings_from_env(),
     )

@@ -1,15 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 import gzip
 import io
+import os
 import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from newsbot.backup import BackupError, backup_database, main
+from newsbot.backup import (
+    BackupError,
+    BackupResult,
+    backup_database,
+    main,
+    needs_catch_up_backup,
+    next_backup_at,
+    run_backup_scheduler,
+)
 
 
 class BackupTests(unittest.TestCase):
@@ -138,6 +149,103 @@ class BackupTests(unittest.TestCase):
             )
         self.assertEqual(code, 1)
         self.assertIn("не найдена", stderr.getvalue())
+
+
+class BackupScheduleTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tz = ZoneInfo("Europe/Moscow")
+        self.daily_at = time(4, 30)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.db_path = self.root / "newsbot.sqlite3"
+        self.backup_dir = self.root / "backups"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_next_backup_at_same_day_and_next_day(self) -> None:
+        before = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)  # 03:00 МСК
+        self.assertEqual(
+            next_backup_at(before, self.daily_at, self.tz),
+            datetime(2027, 1, 1, 1, 30, tzinfo=UTC),
+        )
+        after = datetime(2027, 1, 1, 2, 0, tzinfo=UTC)  # 05:00 МСК
+        self.assertEqual(
+            next_backup_at(after, self.daily_at, self.tz),
+            datetime(2027, 1, 2, 1, 30, tzinfo=UTC),
+        )
+
+    def test_catch_up_checks_latest_backup_against_last_due_time(self) -> None:
+        now = datetime(2027, 1, 1, 2, 0, tzinfo=UTC)  # 05:00 МСК
+        due = datetime(2027, 1, 1, 1, 30, tzinfo=UTC).timestamp()
+        self.assertTrue(
+            needs_catch_up_backup(now, self.daily_at, self.tz, self.backup_dir)
+        )
+
+        self.backup_dir.mkdir()
+        backup = self.backup_dir / "newsbot-20270101-013000.sqlite3.gz"
+        backup.write_bytes(b"x")
+        os.utime(backup, (due - 60, due - 60))
+        self.assertTrue(
+            needs_catch_up_backup(now, self.daily_at, self.tz, self.backup_dir)
+        )
+
+        os.utime(backup, (due + 60, due + 60))
+        self.assertFalse(
+            needs_catch_up_backup(now, self.daily_at, self.tz, self.backup_dir)
+        )
+
+    def test_catch_up_before_daily_time_uses_previous_day(self) -> None:
+        now = datetime(2027, 1, 2, 0, 0, tzinfo=UTC)  # 03:00 МСК
+        yesterday_due = datetime(2027, 1, 1, 1, 30, tzinfo=UTC).timestamp()
+        self.backup_dir.mkdir()
+        backup = self.backup_dir / "newsbot-20270101-013000.sqlite3.gz"
+        backup.write_bytes(b"x")
+        os.utime(backup, (yesterday_due + 60, yesterday_due + 60))
+        self.assertFalse(
+            needs_catch_up_backup(now, self.daily_at, self.tz, self.backup_dir)
+        )
+
+    async def test_scheduler_runs_catch_up_once_and_stops(self) -> None:
+        stop = asyncio.Event()
+        calls: list[tuple[Path, Path, int]] = []
+
+        def fake_backup(db: Path, dest: Path, keep: int) -> BackupResult:
+            calls.append((db, dest, keep))
+            stop.set()
+            return BackupResult(path=dest / "x.sqlite3.gz", size=1, removed=())
+
+        await run_backup_scheduler(
+            self.db_path,
+            self.backup_dir,
+            5,
+            self.daily_at,
+            self.tz,
+            stop,
+            backup_fn=fake_backup,
+            now_fn=lambda: datetime(2027, 1, 1, 2, 0, tzinfo=UTC),
+        )
+        self.assertEqual(calls, [(self.db_path, self.backup_dir, 5)])
+
+    async def test_scheduler_logs_failure_and_does_not_raise(self) -> None:
+        stop = asyncio.Event()
+
+        def failing_backup(db: Path, dest: Path, keep: int) -> BackupResult:
+            stop.set()
+            raise RuntimeError("boom")
+
+        with self.assertLogs("newsbot.backup", level="ERROR") as logs:
+            await run_backup_scheduler(
+                self.db_path,
+                self.backup_dir,
+                5,
+                self.daily_at,
+                self.tz,
+                stop,
+                backup_fn=failing_backup,
+                now_fn=lambda: datetime(2027, 1, 1, 2, 0, tzinfo=UTC),
+            )
+        self.assertIn("Не удалось создать ежедневную резервную копию", logs.output[0])
 
 
 if __name__ == "__main__":
