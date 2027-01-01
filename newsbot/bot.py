@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from datetime import datetime, timedelta
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -15,7 +17,7 @@ from .db import Database
 from .delivery import PostDelivery
 from .models import Channel, User
 from .rendering import CHUNK_LIMIT, ENTITY_LIMIT
-from .utils import format_dt_local, h, shorten, utf16_len
+from .utils import format_dt_local, h, iso_utc, shorten, utcnow, utf16_len
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +28,8 @@ def bot_commands() -> list[BotCommand]:
         BotCommand(command="addchannel", description="Добавить канал-источник"),
         BotCommand(command="delchannel", description="Удалить канал"),
         BotCommand(command="channels", description="Список каналов"),
+        BotCommand(command="mute", description="Заглушить канал"),
+        BotCommand(command="unmute", description="Вернуть посты канала"),
         BotCommand(command="settings", description="Статус подписок"),
         BotCommand(command="pause", description="Пауза уведомлений"),
         BotCommand(command="resume", description="Сбросить старые посты и включить уведомления"),
@@ -68,6 +72,34 @@ async def _answer_long(message: Message, text: str) -> None:
         await message.answer(chunk)
 
 
+# «Навсегда»: дата, которая заведомо позже любого поста.
+MUTE_FOREVER = "9999-12-31T23:59:59+00:00"
+_DURATION_RE = re.compile(r"([1-9]\d{0,3})([mhdмчд])")
+_DURATION_UNITS = {
+    "m": "minutes", "м": "minutes",
+    "h": "hours", "ч": "hours",
+    "d": "days", "д": "days",
+}
+
+
+def _parse_duration(raw: str) -> timedelta | None:
+    match = _DURATION_RE.fullmatch(raw.lower())
+    if match is None:
+        return None
+    return timedelta(**{_DURATION_UNITS[match[2]]: int(match[1])})
+
+
+def _mute_label(muted_until: str | None, tz_name: str) -> str | None:
+    """Текст о действующем муте или None, если канал не заглушён."""
+    if muted_until is None:
+        return None
+    if muted_until == MUTE_FOREVER:
+        return "заглушён"
+    if datetime.fromisoformat(muted_until) <= utcnow():
+        return None
+    return f"заглушён до {format_dt_local(muted_until, tz_name, '%d.%m.%Y %H:%M')}"
+
+
 def _channel_handle(channel: Channel) -> str:
     return f" · @{h(channel.username)}" if channel.username else ""
 
@@ -95,6 +127,8 @@ def _welcome_text(
         "<code>/addchannel @username</code> — добавить источник",
         "<code>/delchannel @username</code> — убрать источник",
         "<code>/channels</code> — список каналов",
+        "<code>/mute @username 8h</code> — заглушить (без срока — навсегда)",
+        "<code>/unmute @username</code> — снова получать посты",
         "<code>/settings</code> — статус подписок",
         "<code>/pause</code> и <code>/resume</code> — пауза и сброс старых новостей",
         "",
@@ -162,6 +196,35 @@ def build_router(
             await message.answer("Сначала отправьте /start.")
             return None
         return user
+
+    async def _find_channel(message: Message, user: User, raw: str) -> Channel | None:
+        """Канал из списка пользователя по номеру или ссылке; сам сообщает об ошибке."""
+        channel: Channel | None = None
+        if raw.isdecimal():
+            items = await db.list_user_channels_with_status(user.id)
+            index = int(raw)
+            if 1 <= index <= len(items):
+                channel = items[index - 1].channel
+        else:
+            lowered = raw.lower()
+            looks_like_id = raw.startswith("-") and raw[1:].isdigit()
+            looks_private = (
+                "t.me/c/" in lowered
+                or "t.me/+" in lowered
+                or "joinchat" in lowered
+                or lowered.startswith("tg://join")
+            )
+            if looks_like_id or looks_private:
+                await message.answer(
+                    "Каналы по числовому ID и приватным ссылкам не поддерживаются. "
+                    "Укажите номер канала из /channels."
+                )
+                return None
+            channel = await db.find_user_channel_by_ref(user.id, raw)
+
+        if channel is None:
+            await message.answer("Не нашёл такой канал в вашем списке. Посмотрите /channels.")
+        return channel
 
     @router.message(CommandStart())
     async def cmd_start(message: Message) -> None:
@@ -254,32 +317,8 @@ def build_router(
             )
             return
 
-        channel: Channel | None = None
-        if raw.isdigit():
-            items = await db.list_user_channels_with_status(user.id)
-            index = int(raw)
-            if 1 <= index <= len(items):
-                channel = items[index - 1].channel
-        else:
-            lowered = raw.lower()
-            looks_like_id = raw.startswith("-") and raw[1:].isdigit()
-            looks_private = (
-                "t.me/c/" in lowered
-                or "t.me/+" in lowered
-                or "joinchat" in lowered
-                or lowered.startswith("tg://join")
-            )
-            if looks_like_id or looks_private:
-                await message.answer(
-                    "Каналы по числовому ID и приватным ссылкам не поддерживаются. "
-                    "Удалите канал по номеру из /channels: "
-                    "<code>/delchannel 2</code>."
-                )
-                return
-            channel = await db.find_user_channel_by_ref(user.id, raw)
-
+        channel = await _find_channel(message, user, raw)
         if channel is None:
-            await message.answer("Не нашёл такой канал в вашем списке. Посмотрите /channels.")
             return
 
         await db.unsubscribe(user.id, channel.id)
@@ -287,6 +326,53 @@ def build_router(
             f"🗑 Убрал <b>{h(channel.title or channel.key)}</b> из списка.\n"
             "Новые посты из него больше не приходят."
         )
+
+    @router.message(Command("mute"))
+    async def cmd_mute(message: Message, command: CommandObject) -> None:
+        user = await _get_user(message)
+        if user is None:
+            return
+        args = (command.args or "").split()
+        duration = _parse_duration(args[1]) if len(args) == 2 else None
+        if not 1 <= len(args) <= 2 or (len(args) == 2 and duration is None):
+            await message.answer(
+                "Укажите канал и, если нужно, срок (m, h, d):\n"
+                "<code>/mute @rian_ru</code> — до /unmute\n"
+                "<code>/mute 2 8h</code> — на 8 часов"
+            )
+            return
+        channel = await _find_channel(message, user, args[0])
+        if channel is None:
+            return
+        until = MUTE_FOREVER if duration is None else iso_utc(utcnow() + duration)
+        await db.set_channel_mute(user.id, channel.id, until)
+        await message.answer(
+            f"🔇 <b>{h(channel.title or channel.key)}</b> — "
+            f"{_mute_label(until, settings.display_timezone)}.\n"
+            "Посты, вышедшие за это время, не придут и позже."
+        )
+
+    @router.message(Command("unmute"))
+    async def cmd_unmute(message: Message, command: CommandObject) -> None:
+        user = await _get_user(message)
+        if user is None:
+            return
+        raw = (command.args or "").strip()
+        if not raw:
+            await message.answer("Укажите канал: <code>/unmute 2</code>")
+            return
+        channel = await _find_channel(message, user, raw)
+        if channel is None:
+            return
+        items = await db.list_user_channels_with_status(user.id)
+        current = next(i.muted_until for i in items if i.channel.id == channel.id)
+        title = h(channel.title or channel.key)
+        if _mute_label(current, settings.display_timezone) is None:
+            await message.answer(f"ℹ️ <b>{title}</b> и так не заглушён.")
+            return
+        # Ставим «сейчас», а не NULL: пропущенное во время мута не досылаем.
+        await db.set_channel_mute(user.id, channel.id, iso_utc(utcnow()))
+        await message.answer(f"🔔 <b>{title}</b>: новые посты снова будут приходить.")
 
     @router.message(Command("channels"))
     async def cmd_channels(message: Message) -> None:
@@ -306,6 +392,9 @@ def build_router(
                 f"<b>{index}. {h(channel.title or channel.username or channel.key)}</b>"
                 f"{_channel_handle(channel)}"
             )
+            mute = _mute_label(item.muted_until, settings.display_timezone)
+            if mute:
+                lines.append(f"   🔇 {mute}")
             if item.last_post_at:
                 lines.append(
                     "   последний пост: "
@@ -320,7 +409,7 @@ def build_router(
             elif channel.last_error:
                 lines.append(f"   ⚠️ {h(shorten(channel.last_error, 120))}")
             lines.append("")
-        lines.append("<i>Удалить: /delchannel 2</i>")
+        lines.append("<i>Удалить: /delchannel 2 · заглушить: /mute 2 8h</i>")
         await _answer_long(message, "\n".join(lines))
 
     @router.message(Command("settings"))

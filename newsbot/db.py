@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS user_channels (
     channel_id     INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
     added_at       TEXT NOT NULL,
     min_message_id INTEGER NOT NULL DEFAULT 0,
+    muted_until    TEXT,
     PRIMARY KEY (user_id, channel_id)
 );
 
@@ -270,6 +271,12 @@ class Database:
                 "ADD COLUMN min_message_id INTEGER NOT NULL DEFAULT 0"
             )
 
+        if "muted_until" not in uc_columns:
+            log.info("Миграция: добавляю user_channels.muted_until")
+            await self._conn.execute(
+                "ALTER TABLE user_channels ADD COLUMN muted_until TEXT"
+            )
+
         post_columns = await self._columns("posts")
         if "notified_at" not in post_columns:
             log.info("Миграция: добавляю posts.notified_at")
@@ -364,9 +371,16 @@ class Database:
             WHERE uc.channel_id = ?
               AND u.enabled = 1
               AND uc.min_message_id < ?
+              AND (
+                    uc.muted_until IS NULL
+                    OR uc.muted_until < (
+                        SELECT posted_at FROM posts
+                        WHERE channel_id = ? AND message_id = ?
+                    )
+              )
             ORDER BY u.id
             """,
-            (channel_id, message_id),
+            (channel_id, message_id, channel_id, message_id),
         )
         return [_user_from_row(row) for row in rows]
 
@@ -382,8 +396,9 @@ class Database:
             FROM user_channels uc
             JOIN users u ON u.id = uc.user_id
             WHERE uc.channel_id = ? AND u.enabled = 1
+              AND (uc.muted_until IS NULL OR uc.muted_until <= ?)
             """,
-            (channel_id,),
+            (channel_id, iso_utc(utcnow())),
         )
         if row is None or not row["n"]:
             return None
@@ -626,7 +641,7 @@ class Database:
         for dup in (row for row in rows if row.id != canonical.id):
             dup_subscriptions = await self._fetchall(
                 """
-                SELECT user_id, added_at, min_message_id
+                SELECT user_id, added_at, min_message_id, muted_until
                 FROM user_channels
                 WHERE channel_id = ?
                 """,
@@ -636,20 +651,25 @@ class Database:
                 await self.conn.execute(
                     """
                     INSERT INTO user_channels
-                        (user_id, channel_id, added_at, min_message_id)
-                    VALUES (?, ?, ?, ?)
+                        (user_id, channel_id, added_at, min_message_id, muted_until)
+                    VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(user_id, channel_id) DO UPDATE SET
                         added_at = MIN(user_channels.added_at, excluded.added_at),
                         min_message_id = MAX(
                             user_channels.min_message_id,
                             excluded.min_message_id
-                        )
+                        ),
+                        muted_until = NULLIF(MAX(
+                            COALESCE(user_channels.muted_until, ''),
+                            COALESCE(excluded.muted_until, '')
+                        ), '')
                     """,
                     (
                         subscription["user_id"],
                         canonical.id,
                         subscription["added_at"],
                         subscription["min_message_id"],
+                        subscription["muted_until"],
                     ),
                 )
             await self.conn.execute(
@@ -886,6 +906,18 @@ class Database:
             await self.conn.commit()
             return cursor.rowcount > 0
 
+    async def set_channel_mute(
+        self, user_id: int, channel_id: int, until: str | None
+    ) -> None:
+        """Посты, опубликованные не позже until, пользователю не доставляются."""
+        await self._execute(
+            """
+            UPDATE user_channels SET muted_until = ?
+            WHERE user_id = ? AND channel_id = ?
+            """,
+            (until, user_id, channel_id),
+        )
+
     async def count_user_channels(self, user_id: int) -> int:
         row = await self._fetchone(
             "SELECT COUNT(*) AS n FROM user_channels WHERE user_id = ?", (user_id,)
@@ -909,7 +941,7 @@ class Database:
     async def list_user_channels_with_status(self, user_id: int) -> list[UserChannel]:
         rows = await self._fetchall(
             """
-            SELECT c.*, uc.min_message_id AS min_message_id,
+            SELECT c.*, uc.min_message_id AS min_message_id, uc.muted_until,
                    (SELECT MAX(p.posted_at) FROM posts p WHERE p.channel_id = c.id) AS last_post_at
             FROM channels c
             JOIN user_channels uc ON uc.channel_id = c.id
@@ -923,6 +955,7 @@ class Database:
                 channel=_channel_from_row(row),
                 last_post_at=row["last_post_at"],
                 min_message_id=int(row["min_message_id"] or 0),
+                muted_until=row["muted_until"],
             )
             for row in rows
         ]
@@ -1165,6 +1198,7 @@ class Database:
                   WHERE uc.channel_id = p.channel_id
                     AND u.enabled = 1
                     AND uc.min_message_id < p.message_id
+                    AND (uc.muted_until IS NULL OR uc.muted_until < p.posted_at)
               )
             ORDER BY p.posted_at, p.id
             """,
